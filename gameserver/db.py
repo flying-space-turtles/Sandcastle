@@ -1,16 +1,32 @@
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
+import logging
 import math
 import os
 import re
 import sqlite3
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Dict, Optional
 
 from checkers.contract import CheckerResult, ServiceTarget
-from models import FlagState, MatchState, RoundState
+from models import (
+    ROUND_COLUMNS,
+    FlagState,
+    Match,
+    MatchState,
+    RoundRecord,
+    RoundState,
+    states_that_can_enter,
+    validate_state_transition,
+)
 from security import hash_team_token, verify_team_token
 
+
+logger = logging.getLogger("sandcastle.db")
 
 DEFAULT_DB_PATH = "/app/data/gameserver.db"
 DEFAULT_CONFIG_PATH = "/app/config/arena.env"
@@ -18,6 +34,10 @@ DEFAULT_SCORING_POLICY_VERSION = "sandcastle-v1"
 DEFAULT_ATTACK_POINTS = 10.0
 DEFAULT_DEFENSE_POINTS = 2.0
 DEFAULT_SLA_POINTS = 1.0
+BUSY_TIMEOUT_MS = 5000
+MAX_TEAM_COUNT = 250
+
+_SAVEPOINT_IDS = itertools.count(1)
 
 
 def get_db_path() -> str:
@@ -29,6 +49,13 @@ def get_config_path() -> str:
 
 
 def get_db_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """Open a connection with explicit transaction control.
+
+    ``isolation_level=None`` disables the sqlite3 module's implicit BEGIN, so a
+    statement outside ``transaction()`` commits on its own and a connection can
+    never silently hold a write transaction (and SQLite's write lock) because a
+    caller forgot to commit or roll back. Group statements with ``transaction()``.
+    """
     if db_path is None:
         db_path = get_db_path()
 
@@ -37,10 +64,60 @@ def get_db_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
         db_dir = os.path.dirname(os.path.abspath(db_path))
         os.makedirs(db_dir, exist_ok=True)
 
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, isolation_level=None)
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
     return conn
+
+
+@contextlib.contextmanager
+def connect(db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
+    """Yield a connection that is always rolled back if still open, then closed."""
+    conn = get_db_connection(db_path)
+    try:
+        yield conn
+    finally:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        finally:
+            conn.close()
+
+
+@contextlib.contextmanager
+def transaction(
+    conn: sqlite3.Connection, *, immediate: bool = True
+) -> Iterator[sqlite3.Connection]:
+    """Run a block atomically: commit on success, roll back on any exception.
+
+    The outermost call starts ``BEGIN IMMEDIATE`` (taking the write lock up
+    front so read-then-write sequences cannot race). A call nested inside an
+    open transaction becomes a SAVEPOINT, so helpers that need atomicity can
+    be composed into a larger unit of work by their caller.
+    """
+    if conn.in_transaction:
+        name = f"sandcastle_sp_{next(_SAVEPOINT_IDS)}"
+        conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            conn.execute(f"RELEASE SAVEPOINT {name}")
+            raise
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+        return
+
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    try:
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def check_db_readiness(db_path: Optional[str] = None) -> bool:
@@ -61,8 +138,7 @@ def check_db_readiness(db_path: Optional[str] = None) -> bool:
 
 def restart_match(conn: sqlite3.Connection, match_id: int = 1) -> tuple:
     """Reset a finished or failed match while preserving registry and policy."""
-    try:
-        conn.execute("BEGIN IMMEDIATE")
+    with transaction(conn):
         row = conn.execute(
             """
             SELECT id, status, created_at, updated_at
@@ -102,17 +178,146 @@ def restart_match(conn: sqlite3.Connection, match_id: int = 1) -> tuple:
             """,
             (match_id,),
         ).fetchone()
-        conn.commit()
         if restarted is None:
             raise RuntimeError("restarted match could not be read back")
         return restarted
-    except Exception:
-        conn.rollback()
-        raise
 
 
-def initialize_schema(conn: sqlite3.Connection) -> None:
-    """Initialize SQLite tables deterministically if they do not exist."""
+class MatchTransitionConflict(RuntimeError):
+    """The match changed state between validation and update."""
+
+
+@dataclass(frozen=True)
+class MatchTransition:
+    previous: MatchState
+    match: Match
+
+    @property
+    def changed(self) -> bool:
+        return self.previous is not self.match.status
+
+
+def transition_match(
+    conn: sqlite3.Connection,
+    target: str | MatchState,
+    match_id: int = 1,
+) -> MatchTransition:
+    """Validate and apply a match state change as one compare-and-set.
+
+    Raises LookupError for a missing match, ValueError for a transition the
+    state machine forbids, and MatchTransitionConflict if the stored state no
+    longer matches what was validated. Same-state requests are no-ops.
+    """
+    with transaction(conn):
+        current = _match_status(conn, match_id)
+        new_state = validate_state_transition(current, target)
+        if new_state is not current:
+            cursor = conn.execute(
+                "UPDATE matches SET status = ? WHERE id = ? AND status = ?",
+                (new_state.value, match_id, current.value),
+            )
+            if cursor.rowcount != 1:
+                raise MatchTransitionConflict(
+                    f"match {match_id} changed state while moving to {new_state.value}"
+                )
+        row = conn.execute(
+            "SELECT id, status, created_at, updated_at FROM matches WHERE id = ?",
+            (match_id,),
+        ).fetchone()
+    return MatchTransition(previous=current, match=Match.from_row(row))
+
+
+def fail_match(conn: sqlite3.Connection, match_id: int = 1) -> bool:
+    """Mark a live match FAILED; leave FINISHED or already FAILED matches alone.
+
+    Returns True when the status changed. Used by the scheduler, which must
+    never overwrite an operator's concurrent FINISHED with FAILED.
+    """
+    sources = sorted(state.value for state in states_that_can_enter(MatchState.FAILED))
+    placeholders = ", ".join("?" for _ in sources)
+    with transaction(conn):
+        cursor = conn.execute(
+            f"UPDATE matches SET status = ? WHERE id = ? AND status IN ({placeholders})",
+            (MatchState.FAILED.value, match_id, *sources),
+        )
+    return cursor.rowcount == 1
+
+
+def _match_status(conn: sqlite3.Connection, match_id: int) -> MatchState:
+    row = conn.execute("SELECT status FROM matches WHERE id = ?", (match_id,)).fetchone()
+    if row is None:
+        raise LookupError(f"match {match_id} does not exist")
+    return MatchState(row[0])
+
+
+def latest_round(conn: sqlite3.Connection, match_id: int = 1) -> RoundRecord | None:
+    row = conn.execute(
+        f"""
+        SELECT {ROUND_COLUMNS}
+        FROM rounds WHERE match_id = ?
+        ORDER BY round_number DESC LIMIT 1
+        """,
+        (match_id,),
+    ).fetchone()
+    return RoundRecord.from_row(row) if row else None
+
+
+Migration = Callable[[sqlite3.Connection], None]
+
+
+def initialize_schema(
+    conn: sqlite3.Connection,
+    migrations: tuple[tuple[int, Migration], ...] | None = None,
+) -> None:
+    """Bring the database to the latest schema version.
+
+    Each pending migration runs in its own transaction together with the
+    ``PRAGMA user_version`` bump, so a failure leaves the database at the
+    previous version with no partial changes, and an up-to-date database
+    runs no migrations at all.
+    """
+    if conn.in_transaction:
+        raise RuntimeError("initialize_schema requires a connection without an open transaction")
+    _enable_wal(conn)
+    current = schema_version(conn)
+    for version, migrate in MIGRATIONS if migrations is None else migrations:
+        if version <= current:
+            continue
+        with transaction(conn):
+            migrate(conn)
+            conn.execute(f"PRAGMA user_version = {int(version)}")
+        logger.info("applied schema migration v%d", version)
+        current = version
+    with transaction(conn):
+        _ensure_default_match(conn)
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Use WAL so API readers never block the scheduler's writes (persists in the file)."""
+    try:
+        conn.execute("PRAGMA journal_mode = WAL").fetchone()
+    except sqlite3.OperationalError:
+        logger.warning("could not enable WAL journal mode; continuing with the default")
+
+
+def _ensure_default_match(conn: sqlite3.Connection) -> None:
+    """Create the default match (ID=1) in CREATED state if it does not exist."""
+    conn.execute(
+        "INSERT OR IGNORE INTO matches (id, status) VALUES (1, ?)",
+        (MatchState.CREATED.value,),
+    )
+
+
+def _migrate_v1_baseline(conn: sqlite3.Connection) -> None:
+    """Baseline schema, including in-place upgrades of pre-versioned databases.
+
+    Every statement is idempotent so it is safe on fresh databases, current
+    unversioned databases, and the legacy layouts handled by the helpers.
+    """
     cursor = conn.cursor()
 
     # Matches table
@@ -180,14 +385,20 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         END;
     """)
 
-    # Initialize a default match (ID=1) if none exists, in CREATED state
-    cursor.execute("SELECT COUNT(*) FROM matches WHERE id = 1;")
-    if cursor.fetchone()[0] == 0:
-        cursor.execute(
-            "INSERT INTO matches (id, status) VALUES (1, ?);", (MatchState.CREATED.value,)
-        )
 
-    conn.commit()
+def _migrate_v2_registry_active_flags(conn: sqlite3.Connection) -> None:
+    """Soft-deactivation flags so registry sync never deletes rows with history."""
+    for table in ("teams", "services"):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "active" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
+
+
+MIGRATIONS: tuple[tuple[int, Migration], ...] = (
+    (1, _migrate_v1_baseline),
+    (2, _migrate_v2_registry_active_flags),
+)
+SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 
 def _create_checker_results_table(conn: sqlite3.Connection) -> None:
@@ -493,51 +704,51 @@ def persist_checker_result(
     if round_number < 0:
         raise ValueError("round_number must be non-negative")
     data_json = json.dumps(result.data, sort_keys=True, separators=(",", ":"))
-    conn.execute(
-        """
-        INSERT INTO checker_results (
-            match_id, team_id, service_id, round_number, operation,
-            plugin_name, plugin_version, status, message,
-            duration_ms, data_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(match_id, team_id, service_id, round_number, operation) DO UPDATE SET
-            plugin_name=excluded.plugin_name,
-            plugin_version=excluded.plugin_version,
-            status=excluded.status,
-            message=excluded.message,
-            duration_ms=excluded.duration_ms,
-            data_json=excluded.data_json,
-            created_at=CURRENT_TIMESTAMP
-        """,
-        (
-            match_id,
-            target.team_id,
-            target.service_id,
-            round_number,
-            result.operation.value,
-            result.plugin_name,
-            result.plugin_version,
-            result.status.value,
-            result.message,
-            result.duration_ms,
-            data_json,
-        ),
-    )
-    conn.commit()
-    row = conn.execute(
-        """
-        SELECT id FROM checker_results
-        WHERE match_id = ? AND team_id = ? AND service_id = ?
-          AND round_number = ? AND operation = ?
-        """,
-        (
-            match_id,
-            target.team_id,
-            target.service_id,
-            round_number,
-            result.operation.value,
-        ),
-    ).fetchone()
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO checker_results (
+                match_id, team_id, service_id, round_number, operation,
+                plugin_name, plugin_version, status, message,
+                duration_ms, data_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(match_id, team_id, service_id, round_number, operation) DO UPDATE SET
+                plugin_name=excluded.plugin_name,
+                plugin_version=excluded.plugin_version,
+                status=excluded.status,
+                message=excluded.message,
+                duration_ms=excluded.duration_ms,
+                data_json=excluded.data_json,
+                created_at=CURRENT_TIMESTAMP
+            """,
+            (
+                match_id,
+                target.team_id,
+                target.service_id,
+                round_number,
+                result.operation.value,
+                result.plugin_name,
+                result.plugin_version,
+                result.status.value,
+                result.message,
+                result.duration_ms,
+                data_json,
+            ),
+        )
+        row = conn.execute(
+            """
+            SELECT id FROM checker_results
+            WHERE match_id = ? AND team_id = ? AND service_id = ?
+              AND round_number = ? AND operation = ?
+            """,
+            (
+                match_id,
+                target.team_id,
+                target.service_id,
+                round_number,
+                result.operation.value,
+            ),
+        ).fetchone()
     if row is None:
         raise RuntimeError("persisted checker result could not be read back")
     return int(row[0])
@@ -562,91 +773,49 @@ def parse_arena_config(path: str) -> Dict[str, str]:
     return values
 
 
-def sync_registry(conn: sqlite3.Connection, config_path: str) -> None:
-    """Synchronize teams and services in SQLite with the current arena.env configuration."""
-    cursor = conn.cursor()
+class RegistryConfigError(ValueError):
+    """The arena configuration cannot be used to build the team/service registry."""
+
+
+@dataclass(frozen=True)
+class RegistrySyncResult:
+    active_team_ids: tuple[int, ...]
+    inactive_team_ids: tuple[int, ...]
+    service_name: str
+    inactive_service_names: tuple[str, ...]
+
+
+def sync_registry(conn: sqlite3.Connection, config_path: str) -> RegistrySyncResult:
+    """Synchronize teams and services in SQLite with the current arena.env configuration.
+
+    Teams and services that are no longer configured are deactivated rather
+    than deleted: their rounds, flags, submissions and score events stay intact
+    and lowering ARENA_TEAM_COUNT after a match can never break startup. The
+    whole sync is one transaction, and an unreadable or invalid configuration
+    raises RegistryConfigError instead of silently registering zero teams.
+    """
+    if not os.path.isfile(config_path):
+        raise RegistryConfigError(f"arena config not found: {config_path}")
     config = parse_arena_config(config_path)
 
-    # 1. Parse team count
-    team_count_str = config.get("ARENA_TEAM_COUNT", "0")
-    try:
-        team_count = int(team_count_str)
-    except ValueError:
-        team_count = 0
+    team_count = _parse_bounded_int(config, "ARENA_TEAM_COUNT", None, 1, MAX_TEAM_COUNT)
+    service_port = _parse_bounded_int(config, "ARENA_SERVICE_PORT", 8080, 1, 65535)
 
-    # 2. Parse service port
-    service_port_str = config.get("ARENA_SERVICE_PORT", "8080")
-    try:
-        service_port = int(service_port_str)
-    except ValueError:
-        service_port = 8080
-
-    # 3. Parse subnet to construct team IPs
     subnet = config.get("ARENA_CTF_SUBNET", "10.10.0.0/16")
     match = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.0\.0/16", subnet)
-    if match:
-        network_prefix = f"{int(match.group(1))}.{int(match.group(2))}"
-    else:
-        network_prefix = "10.10"
+    if not match or any(int(octet) > 255 for octet in match.groups()):
+        raise RegistryConfigError(f"ARENA_CTF_SUBNET must be an A.B.0.0/16 network, got {subnet!r}")
+    network_prefix = f"{int(match.group(1))}.{int(match.group(2))}"
 
     team_token_pattern = config.get(
         "ARENA_TEAM_TOKEN_PATTERN",
         "sandcastle-team{team}-submission-token-change-me",
     )
     if "{team}" not in team_token_pattern:
-        raise ValueError("ARENA_TEAM_TOKEN_PATTERN must contain {team}")
+        raise RegistryConfigError("ARENA_TEAM_TOKEN_PATTERN must contain {team}")
 
-    # Synchronize Teams
-    if team_count > 0:
-        # Keep track of active team IDs
-        active_team_ids = set()
-        for i in range(1, team_count + 1):
-            team_id = i
-            active_team_ids.add(team_id)
-            team_name = f"Team {i}"
-            team_token = team_token_pattern.replace("{team}", str(i))
-            existing = cursor.execute(
-                "SELECT token FROM teams WHERE id = ?",
-                (team_id,),
-            ).fetchone()
-            if existing is not None and verify_team_token(team_token, existing[0]):
-                team_token_hash = existing[0]
-            else:
-                team_token_hash = hash_team_token(team_token)
-            team_ip = f"{network_prefix}.{i}.3"
-
-            # Insert or update
-            cursor.execute(
-                """
-                INSERT INTO teams (id, name, token, ip_address)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name=excluded.name,
-                    token=excluded.token,
-                    ip_address=excluded.ip_address;
-                """,
-                (team_id, team_name, team_token_hash, team_ip),
-            )
-
-        # Remove extra teams not in configuration
-        cursor.execute("SELECT id FROM teams;")
-        all_db_ids = [row[0] for row in cursor.fetchall()]
-        for db_id in all_db_ids:
-            if db_id not in active_team_ids:
-                cursor.execute("DELETE FROM teams WHERE id = ?;", (db_id,))
-
-    # Synchronize default service (example-vuln)
     service_template = config.get("ARENA_SERVICE_TEMPLATE", "services/example-vuln")
-    service_name = os.path.basename(service_template) if service_template else "example-vuln"
-
-    cursor.execute(
-        """
-        INSERT INTO services (name, port)
-        VALUES (?, ?)
-        ON CONFLICT(name) DO UPDATE SET port=excluded.port;
-        """,
-        (service_name, service_port),
-    )
+    service_name = os.path.basename(service_template.rstrip("/")) or "example-vuln"
 
     scoring_values = (
         DEFAULT_SCORING_POLICY_VERSION,
@@ -666,20 +835,93 @@ def sync_registry(conn: sqlite3.Connection, config_path: str) -> None:
             "ARENA_SCORE_SLA_POINTS",
         ),
     )
-    cursor.execute(
-        """
-        UPDATE matches
-        SET scoring_policy_version = ?, attack_points = ?,
-            defense_points = ?, sla_points = ?
-        WHERE id = 1 AND status = ?
-          AND NOT EXISTS (
-              SELECT 1 FROM score_events WHERE match_id = matches.id
-          )
-        """,
-        (*scoring_values, MatchState.CREATED.value),
+
+    active_team_ids = tuple(range(1, team_count + 1))
+    with transaction(conn):
+        for team_id in active_team_ids:
+            team_token = team_token_pattern.replace("{team}", str(team_id))
+            existing = conn.execute(
+                "SELECT token FROM teams WHERE id = ?",
+                (team_id,),
+            ).fetchone()
+            if existing is not None and verify_team_token(team_token, existing[0]):
+                team_token_hash = existing[0]
+            else:
+                team_token_hash = hash_team_token(team_token)
+            conn.execute(
+                """
+                INSERT INTO teams (id, name, token, ip_address, active)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    token=excluded.token,
+                    ip_address=excluded.ip_address,
+                    active=1
+                """,
+                (team_id, f"Team {team_id}", team_token_hash, f"{network_prefix}.{team_id}.3"),
+            )
+        conn.execute("UPDATE teams SET active = 0 WHERE id > ? AND active = 1", (team_count,))
+        inactive_team_ids = tuple(
+            int(row[0]) for row in conn.execute("SELECT id FROM teams WHERE active = 0 ORDER BY id")
+        )
+
+        conn.execute(
+            """
+            INSERT INTO services (name, port, active)
+            VALUES (?, ?, 1)
+            ON CONFLICT(name) DO UPDATE SET port=excluded.port, active=1
+            """,
+            (service_name, service_port),
+        )
+        conn.execute(
+            "UPDATE services SET active = 0 WHERE name != ? AND active = 1",
+            (service_name,),
+        )
+        inactive_service_names = tuple(
+            str(row[0])
+            for row in conn.execute("SELECT name FROM services WHERE active = 0 ORDER BY id")
+        )
+
+        conn.execute(
+            """
+            UPDATE matches
+            SET scoring_policy_version = ?, attack_points = ?,
+                defense_points = ?, sla_points = ?
+            WHERE id = 1 AND status = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM score_events WHERE match_id = matches.id
+              )
+            """,
+            (*scoring_values, MatchState.CREATED.value),
+        )
+
+    return RegistrySyncResult(
+        active_team_ids=active_team_ids,
+        inactive_team_ids=inactive_team_ids,
+        service_name=service_name,
+        inactive_service_names=inactive_service_names,
     )
 
-    conn.commit()
+
+def _parse_bounded_int(
+    config: Dict[str, str],
+    key: str,
+    default: int | None,
+    minimum: int,
+    maximum: int,
+) -> int:
+    raw = config.get(key)
+    if raw is None or raw == "":
+        if default is None:
+            raise RegistryConfigError(f"{key} is required")
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RegistryConfigError(f"{key} must be an integer, got {raw!r}") from exc
+    if not minimum <= value <= maximum:
+        raise RegistryConfigError(f"{key} must be between {minimum} and {maximum}, got {value}")
+    return value
 
 
 def _parse_non_negative_score(raw: str | None, default: float, name: str) -> float:
@@ -688,9 +930,9 @@ def _parse_non_negative_score(raw: str | None, default: float, name: str) -> flo
     try:
         value = float(raw)
     except ValueError as exc:
-        raise ValueError(f"{name} must be numeric") from exc
+        raise RegistryConfigError(f"{name} must be numeric") from exc
     if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be non-negative")
+        raise RegistryConfigError(f"{name} must be non-negative")
     return value
 
 

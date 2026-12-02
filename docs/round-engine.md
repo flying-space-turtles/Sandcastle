@@ -19,6 +19,8 @@ for every target before CHECK and GET are scheduled. Each result is persisted
 as it completes, including DOWN, MUMBLE, and CORRUPT outcomes. Service failures
 therefore complete the round with recorded SLA outcomes; only an internal
 database or lifecycle invariant failure marks the round and match `FAILED`.
+If an operator finished the match while that round was running, the match
+stays `FINISHED` and only the round is marked `FAILED`.
 
 `ARENA_CHECKER_MAX_CONCURRENCY` bounds simultaneous checker jobs.
 `ARENA_ROUND_DURATION_SECONDS` controls the interval between persisted round
@@ -77,6 +79,12 @@ curl -s -X POST http://localhost:8000/api/match/start \
 # Read the latest persisted round.
 curl -s http://localhost:8000/api/rounds/current
 ```
+
+Match state changes are validated and applied in one transaction, so
+concurrent controls take effect in some serial order: a request that is no
+longer valid by the time it runs (for example pause after finish) returns
+`400`, and repeating the current state is a no-op that returns `200`. Every
+endpoint also answers without the `/api` prefix.
 
 Single-step returns `409` unless the match is `PAUSED`. It never changes the
 match back to `RUNNING`. Restart returns `409` unless the match is `FINISHED`

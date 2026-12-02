@@ -89,6 +89,19 @@ class FlaskSession:
         )
 
 
+def run_and_persist(runner, conn, plugin, request, round_number, match_id=1):
+    """Execute a checker operation and journal it, as the round engine does."""
+    result = runner.execute(plugin, request)
+    db.persist_checker_result(
+        conn,
+        target=request.context.target,
+        round_number=round_number,
+        result=result,
+        match_id=match_id,
+    )
+    return result
+
+
 class CheckerRunnerTest(unittest.TestCase):
     def setUp(self) -> None:
         self.conn = db.get_db_connection(":memory:")
@@ -127,7 +140,8 @@ class CheckerRunnerTest(unittest.TestCase):
         )
         for round_number, plugin, expected in cases:
             with self.subTest(status=expected):
-                result = self.runner.run(
+                result = run_and_persist(
+                    self.runner,
                     self.conn,
                     plugin,
                     CheckRequest(self.context),
@@ -140,7 +154,8 @@ class CheckerRunnerTest(unittest.TestCase):
         with patch("checkers.runner.concurrent.futures.ThreadPoolExecutor") as executor:
             future = executor.return_value.submit.return_value
             future.result.side_effect = concurrent.futures.TimeoutError
-            result = self.runner.run(
+            result = run_and_persist(
+                self.runner,
                 self.conn,
                 StubChecker(),
                 CheckRequest(self.context),
@@ -158,7 +173,7 @@ class CheckerRunnerTest(unittest.TestCase):
             CheckRequest(self.context),
         )
         for request in requests:
-            self.runner.run(self.conn, plugin, request, 6)
+            run_and_persist(self.runner, self.conn, plugin, request, 6)
 
         rows = self.conn.execute(
             "SELECT operation, status, data_json FROM checker_results "
@@ -181,7 +196,8 @@ class CheckerRunnerTest(unittest.TestCase):
         )
 
         wrong_context = OperationContext(self.target, other_team, 0.05)
-        result = self.runner.run(
+        result = run_and_persist(
+            self.runner,
             self.conn,
             StubChecker(),
             CheckRequest(wrong_context),
@@ -213,6 +229,7 @@ class CheckerRunnerTest(unittest.TestCase):
             "INSERT INTO checker_results (team_id, service_id, round_number, status, details) "
             "VALUES (1, 1, 1, 'UP', 'legacy result')"
         )
+        conn.commit()  # the legacy database already exists on disk
         db.initialize_schema(conn)
         row = conn.execute("SELECT operation, plugin_name, message FROM checker_results").fetchone()
         self.assertEqual(row, ("CHECK", "legacy", "legacy result"))
@@ -287,7 +304,8 @@ class TurtleNotesCheckerTest(unittest.TestCase):
 
     def test_real_put_get_check_and_corrupt_workflow(self) -> None:
         flag = "FLAG{1234567890abcdef1234567890abcdef}"
-        put_result = self.runner.run(
+        put_result = run_and_persist(
+            self.runner,
             self.conn,
             self.checker,
             PutRequest(self.context, flag),
@@ -295,7 +313,8 @@ class TurtleNotesCheckerTest(unittest.TestCase):
         )
         self.assertEqual(put_result.status, CheckerStatus.UP)
 
-        get_result = self.runner.run(
+        get_result = run_and_persist(
+            self.runner,
             self.conn,
             self.checker,
             GetRequest(self.context, flag, put_result.data),
@@ -303,7 +322,8 @@ class TurtleNotesCheckerTest(unittest.TestCase):
         )
         self.assertEqual(get_result.status, CheckerStatus.UP)
 
-        check_result = self.runner.run(
+        check_result = run_and_persist(
+            self.runner,
             self.conn,
             self.checker,
             CheckRequest(self.context),
@@ -328,7 +348,8 @@ class TurtleNotesCheckerTest(unittest.TestCase):
         service_db.commit()
         service_db.close()
 
-        corrupt_result = self.runner.run(
+        corrupt_result = run_and_persist(
+            self.runner,
             self.conn,
             self.checker,
             GetRequest(self.context, flag, put_result.data),

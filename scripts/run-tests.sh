@@ -166,6 +166,10 @@ step "Gameserver unit tests"
 python3 -B "${ROOT}/tests/gameserver_test.py"
 
 # ---------------------------------------------------------------------------
+step "Gameserver database and match-state reliability tests"
+python3 -B "${ROOT}/tests/gameserver_reliability_test.py"
+
+# ---------------------------------------------------------------------------
 step "Deterministic scoring tests"
 python3 -B "${ROOT}/tests/scoring_test.py"
 

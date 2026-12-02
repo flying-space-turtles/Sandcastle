@@ -103,6 +103,13 @@ Unmarked directories are participant-owned and are rejected unless the
 operator explicitly selects destructive overwrite. Reducing team count also
 requires explicit handling of stale higher-numbered containers.
 
+The gameserver registry never deletes teams or services. At startup, teams
+above `ARENA_TEAM_COUNT` and services other than the configured template are
+marked inactive and keep their match history. Rounds, submissions and the
+dashboard use active entries only; standings also list an inactive team that
+already scored in the current match. A missing or invalid configuration stops
+the gameserver at startup instead of registering zero teams.
+
 `arena.sh down` removes containers but preserves source and named app data.
 `arena.sh restart` applies the same preservation before startup.
 `arena.sh reset` additionally removes `sandcastle_team<N>-data` volumes while
@@ -120,6 +127,12 @@ per match/team/service/round. Starting a later persisted round expires older
 flags according to `ARENA_FLAG_EXPIRY_ROUNDS`. Checker failures remain normal
 round outcomes; an internal persistence invariant failure marks the round and
 match failed.
+
+SQLite runs in WAL mode, so dashboard reads never block scheduler writes. Every
+multi-statement write runs in one `BEGIN IMMEDIATE` transaction that rolls back
+on any error, so a failure cannot leave the database locked. Schema changes are
+versioned migrations keyed on `PRAGMA user_version`; each one is applied
+atomically and an up-to-date database runs none.
 
 Automatic scheduling reads `ARENA_ROUND_DURATION_SECONDS`. Checker jobs use a
 bounded executor configured by `ARENA_CHECKER_MAX_CONCURRENCY`. Operator pause,

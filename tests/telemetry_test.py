@@ -269,7 +269,6 @@ class SchemaTests(unittest.TestCase):
             "ROUND_STARTED",
             "ROUND_COMPLETED",
             "ROUND_FAILED",
-            "SUBMISSION_RECEIVED",
             "SUBMISSION_ACCEPTED",
             "SUBMISSION_REJECTED",
             "MATCH_STATE_CHANGED",

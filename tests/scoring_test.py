@@ -276,7 +276,17 @@ class ScoringTest(unittest.TestCase):
         self.assertEqual(responses[1][0], 200)
         self.assertEqual(responses[1][1]["round_number"], 1)
         self.assertEqual(responses[1][1]["standings"][0]["defense"], 2.0)
-        self.assertEqual(responses[2], (404, {"code": "ROUND_NOT_FOUND", "round_number": 99}))
+        self.assertEqual(
+            responses[2],
+            (
+                404,
+                {
+                    "code": "ROUND_NOT_FOUND",
+                    "error": "round 99 does not exist",
+                    "round_number": 99,
+                },
+            ),
+        )
 
 
 class ScoringMigrationTest(unittest.TestCase):
@@ -323,6 +333,7 @@ class ScoringMigrationTest(unittest.TestCase):
             VALUES (1, 1, 'ATTACK', 1.0)
             """
         )
+        conn.commit()  # the legacy database already exists on disk
 
         db.initialize_schema(conn)
 

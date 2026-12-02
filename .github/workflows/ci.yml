@@ -202,6 +202,8 @@ jobs:
             command: python3 -B tests/gameserver_test.py SubmissionServiceTest
           - layer: api
             command: python3 -B tests/gameserver_test.py GameserverHTTPTest
+          - layer: reliability
+            command: python3 -B tests/gameserver_reliability_test.py
           - layer: round-engine
             command: python3 -B tests/round_engine_test.py
           - layer: scoring

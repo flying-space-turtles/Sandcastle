@@ -3,23 +3,25 @@
 main.py — Minimal gameserver HTTP API for the Sandcastle Attack & Defense CTF.
 ================================================================================
 
-Exposes:
-  - GET  /health      → Liveness and database connectivity checks
-  - GET  /match       → Read-only current match status (and state info)
-  - POST /match/state → Transition the match state (idempotent, validated)
-  - GET  /teams       → List registered teams and details
-  - GET  /services    → List registered services and details
-  - GET  /rounds/current → Read the latest persisted round
-  - POST /match/pause → Pause automatic round creation
-  - POST /match/resume → Resume automatic round creation
-  - POST /match/start → Start a created match
-  - POST /match/finish → Finish a running or paused match
-  - POST /match/restart → Reset a finished or failed match to CREATED
-  - POST /rounds/step → Run one round while paused
-  - POST /flags/submit → Authenticated flag submission
-  - GET  /standings → Current deterministic standings
+Every path also answers with an ``/api`` prefix (used by the visualizer proxy).
+Routes marked * require the operator Bearer token. Errors share one shape:
+``{"code": "<MACHINE_CODE>", "error": "<human message>"}``.
+
+  - GET  /health                → Liveness and database connectivity checks
+  - GET  /match                 → Current match status
+  - GET  /teams, /services      → Registered teams/services (with ``active`` flag)
+  - GET  /rounds/current        → Latest persisted round
+  - GET  /standings             → Current deterministic standings
   - GET  /rounds/{number}/scores → Per-round score breakdown
-  - GET  /dashboard → Authoritative operator-console snapshot
+  - GET  /dashboard             → Authoritative operator-console snapshot
+  - GET  /telemetry/export *    → Telemetry events for ?match_id=N
+  - GET  /telemetry/metrics *   → Per-team metrics for ?match_id=N
+  - POST /flags/submit          → Authenticated flag submission (team token)
+  - POST /match/state *         → Transition to {"status": ...} (validated, idempotent)
+  - POST /match/start|pause|resume|finish * → Named match transitions
+  - POST /match/restart *       → Reset a finished or failed match to CREATED
+  - POST /rounds/step *         → Run one round while paused
+  - POST /telemetry/ingest *    → Store forwarded telemetry events
 """
 
 from __future__ import annotations
@@ -27,19 +29,23 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import logging
 import os
 import re
 import sys
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, parse_qs, urlparse
 
 import db
 import telemetry
-from models import Match, MatchState, validate_state_transition
+from models import Match, MatchState
 from scoring import (
     TIEBREAKER,
+    ensure_score_events,
     get_scoring_policy,
     reconcile_score_events,
     standings_from_events,
@@ -53,12 +59,76 @@ from submissions import (
 from tick_engine import OperatorStateError, RoundEngineError, TickEngine, build_tick_engine
 
 
+logger = logging.getLogger("sandcastle.gameserver")
+
 ALLOWED_ORIGINS = re.compile(r"^https?://localhost(:\d+)?$")
+
+SUBMISSION_HTTP_STATUS = {
+    SubmissionCode.ACCEPTED: 201,
+    SubmissionCode.DUPLICATE: 409,
+    SubmissionCode.SELF_OWNED: 403,
+    SubmissionCode.EXPIRED: 410,
+    SubmissionCode.MALFORMED: 400,
+    SubmissionCode.UNKNOWN: 404,
+}
+
+MATCH_ACTION_TARGETS = {
+    "start": MatchState.RUNNING,
+    "resume": MatchState.RUNNING,
+    "pause": MatchState.PAUSED,
+    "finish": MatchState.FINISHED,
+}
+
+CHECKER_STATUS_PRIORITY = {"DOWN": 4, "CORRUPT": 3, "MUMBLE": 2, "UP": 1}
+
+
+@dataclass(frozen=True)
+class Route:
+    method: str
+    pattern: re.Pattern[str]
+    handler: str
+    operator: bool = False
+
+
+def _route(method: str, path: str, handler: str, *, operator: bool = False) -> Route:
+    return Route(method, re.compile(path), handler, operator)
+
+
+# Paths are matched after an optional leading "/api" is stripped, so every
+# endpoint answers both with and without the prefix the visualizer proxy uses.
+ROUTES: tuple[Route, ...] = (
+    _route("GET", r"/health", "_get_health"),
+    _route("GET", r"/match", "_get_match"),
+    _route("GET", r"/teams", "_get_teams"),
+    _route("GET", r"/services", "_get_services"),
+    _route("GET", r"/rounds/current", "_get_current_round"),
+    _route("GET", r"/standings", "_get_standings"),
+    _route("GET", r"/dashboard", "_get_dashboard"),
+    _route("GET", r"/rounds/(?P<round_number>\d+)/scores", "_get_round_scores"),
+    _route("GET", r"/telemetry/export", "_get_telemetry_export", operator=True),
+    _route("GET", r"/telemetry/metrics", "_get_telemetry_metrics", operator=True),
+    _route("POST", r"/flags/submit", "_post_flag_submission"),
+    _route("POST", r"/match/restart", "_post_match_restart", operator=True),
+    _route("POST", r"/match/state", "_post_match_state", operator=True),
+    _route(
+        "POST",
+        r"/match/(?P<action>start|pause|resume|finish)",
+        "_post_match_action",
+        operator=True,
+    ),
+    _route("POST", r"/rounds/step", "_post_round_step", operator=True),
+    _route("POST", r"/telemetry/ingest", "_post_telemetry_ingest", operator=True),
+)
+
+
+def normalize_path(raw_path: str) -> str:
+    path = raw_path.rstrip("/") or "/"
+    if path == "/api" or path.startswith("/api/"):
+        path = path[len("/api") :] or "/"
+    return path
 
 
 def _emit_submission(result: Any, team_id: int) -> None:
-    from submissions import SubmissionCode
-
     event = (
         telemetry.SUBMISSION_ACCEPTED
         if result.code is SubmissionCode.ACCEPTED
@@ -82,6 +152,8 @@ class GameserverAPIHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         # Silence default access logging to keep stdout clean
         pass
+
+    # ── response helpers ────────────────────────────────────────────────────
 
     def _cors(self) -> None:
         origin = self.headers.get("Origin", "")
@@ -108,6 +180,17 @@ class GameserverAPIHandler(BaseHTTPRequestHandler):
         self._cors()
         self.end_headers()
         self.wfile.write(data)
+
+    def _error(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        headers: dict[str, str] | None = None,
+        **extra: Any,
+    ) -> None:
+        """The one error shape: a stable machine ``code`` and a human ``error``."""
+        self._json(status, {"code": code, "error": message, **extra}, headers)
 
     def _read_body(self) -> dict:
         try:
@@ -137,42 +220,117 @@ class GameserverAPIHandler(BaseHTTPRequestHandler):
             or token is None
             or not hmac.compare_digest(token, self.operator_token)
         ):
-            self._json(
+            self._error(
                 401,
-                {
-                    "code": "OPERATOR_UNAUTHORIZED",
-                    "error": "operator credential required",
-                },
+                "OPERATOR_UNAUTHORIZED",
+                "operator credential required",
                 {"WWW-Authenticate": "Bearer"},
             )
             return False
         return True
 
+    # ── dispatch ────────────────────────────────────────────────────────────
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def _dispatch(self, method: str) -> None:
+        parsed = urlparse(self.path)
+        path = normalize_path(parsed.path)
+        for route in ROUTES:
+            if route.method != method:
+                continue
+            match = route.pattern.fullmatch(path)
+            if match is None:
+                continue
+            if route.operator and not self._require_operator():
+                return
+            handler: Callable[..., None] = getattr(self, route.handler)
+            try:
+                handler(parsed, **match.groupdict())
+            except Exception:  # noqa: BLE001 - HTTP boundary; never leak internals
+                logger.exception("%s %s failed", method, path)
+                self._error(500, "INTERNAL_ERROR", "internal server error")
+            return
+        self._error(404, "NOT_FOUND", "not found")
+
+    # ── read endpoints ──────────────────────────────────────────────────────
+
+    def _get_health(self, _parsed: ParseResult) -> None:
+        if db.check_db_readiness():
+            self._json(200, {"status": "UP", "database": "connected"})
+        else:
+            self._json(503, {"status": "DOWN", "database": "disconnected"})
+
+    def _get_match(self, _parsed: ParseResult) -> None:
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, status, created_at, updated_at FROM matches WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            self._error(404, "MATCH_NOT_FOUND", "match not found")
+            return
+        self._json(200, Match.from_row(row).as_dict())
+
+    def _get_teams(self, _parsed: ParseResult) -> None:
+        with db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, ip_address, active FROM teams ORDER BY id ASC"
+            ).fetchall()
+        teams = [
+            {"id": row[0], "name": row[1], "ip_address": row[2], "active": bool(row[3])}
+            for row in rows
+        ]
+        self._json(200, {"teams": teams})
+
+    def _get_services(self, _parsed: ParseResult) -> None:
+        with db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, port, active FROM services ORDER BY id ASC"
+            ).fetchall()
+        services = [
+            {"id": row[0], "name": row[1], "port": row[2], "active": bool(row[3])} for row in rows
+        ]
+        self._json(200, {"services": services})
+
+    def _get_current_round(self, _parsed: ParseResult) -> None:
+        with db.connect() as conn:
+            record = db.latest_round(conn, match_id=1)
+        if record is None:
+            self._error(404, "ROUND_NOT_FOUND", "no rounds have started")
+            return
+        self._json(200, record.as_dict())
+
+    def _get_standings(self, _parsed: ParseResult) -> None:
+        self._scores()
+
+    def _get_round_scores(self, _parsed: ParseResult, round_number: str) -> None:
+        self._scores(int(round_number))
+
+    def _get_dashboard(self, _parsed: ParseResult) -> None:
+        self._dashboard()
+
     def _dashboard(self) -> None:
-        conn = None
-        try:
-            conn = db.get_db_connection()
+        with db.connect() as conn:
             match_row = conn.execute(
-                """
-                SELECT id, status, created_at, updated_at
-                FROM matches WHERE id = 1
-                """
+                "SELECT id, status, created_at, updated_at FROM matches WHERE id = 1"
             ).fetchone()
             if match_row is None:
-                self._json(404, {"code": "MATCH_NOT_FOUND"})
+                self._error(404, "MATCH_NOT_FOUND", "match not found")
                 return
 
-            round_row = conn.execute(
-                """
-                SELECT id, match_id, round_number, status, started_at,
-                       deadline_at, completed_at, duration_seconds, error
-                FROM rounds WHERE match_id = 1
-                ORDER BY round_number DESC LIMIT 1
-                """
-            ).fetchone()
-            round_number = int(round_row[2]) if round_row is not None else None
+            current_round = db.latest_round(conn, match_id=1)
+            round_number = current_round.round_number if current_round is not None else None
 
-            reconcile_score_events(conn, match_id=1)
+            ensure_score_events(conn, match_id=1)
             policy = get_scoring_policy(conn, match_id=1)
             standings = standings_from_events(conn, match_id=1)
             service_rows = conn.execute(
@@ -188,551 +346,263 @@ class GameserverAPIHandler(BaseHTTPRequestHandler):
                  AND cr.service_id = s.id
                  AND cr.match_id = 1
                  AND cr.round_number = ?
+                WHERE t.active = 1 AND s.active = 1
                 ORDER BY t.id, s.id, cr.operation
                 """,
                 (round_number if round_number is not None else -1,),
             ).fetchall()
 
-            services: dict[tuple[int, int], dict[str, object]] = {}
-            for row in service_rows:
-                key = (int(row[0]), int(row[2]))
-                service = services.setdefault(
-                    key,
-                    {
-                        "team_id": int(row[0]),
-                        "team_name": str(row[1]),
-                        "service_id": int(row[2]),
-                        "service_name": str(row[3]),
-                        "port": int(row[4]),
-                        "round_number": round_number,
-                        "status": "PENDING",
-                        "operations": {},
-                        "last_checked_at": None,
-                    },
-                )
-                if row[5] is None:
-                    continue
-                operations = service["operations"]
-                assert isinstance(operations, dict)
-                operations[str(row[5])] = {
-                    "status": str(row[6]),
-                    "message": str(row[7]),
-                    "duration_ms": int(row[8]),
-                    "created_at": str(row[9]),
-                }
-                service["last_checked_at"] = str(row[9])
-
-            status_priority = {"DOWN": 4, "CORRUPT": 3, "MUMBLE": 2, "UP": 1}
-            for service in services.values():
-                operations = service["operations"]
-                assert isinstance(operations, dict)
-                statuses = [
-                    str(operation["status"])
-                    for operation in operations.values()
-                    if isinstance(operation, dict)
-                ]
-                if statuses:
-                    service["status"] = max(
-                        statuses,
-                        key=lambda status: status_priority.get(status, 0),
-                    )
-
-            match_obj = Match.from_row(match_row)
-            current_round = None
-            if round_row is not None:
-                current_round = {
-                    "id": round_row[0],
-                    "match_id": round_row[1],
-                    "round_number": round_row[2],
-                    "status": round_row[3],
-                    "started_at": round_row[4],
-                    "deadline_at": round_row[5],
-                    "completed_at": round_row[6],
-                    "duration_seconds": round_row[7],
-                    "error": round_row[8],
-                }
-            self._json(
-                200,
+        services: dict[tuple[int, int], dict[str, Any]] = {}
+        for row in service_rows:
+            service = services.setdefault(
+                (int(row[0]), int(row[2])),
                 {
-                    "match": {
-                        "match_id": match_obj.id,
-                        "status": match_obj.status.value,
-                        "created_at": match_obj.created_at,
-                        "updated_at": match_obj.updated_at,
-                    },
-                    "round": current_round,
-                    "policy": policy.as_dict(),
-                    "standings": standings,
-                    "services": list(services.values()),
+                    "team_id": int(row[0]),
+                    "team_name": str(row[1]),
+                    "service_id": int(row[2]),
+                    "service_name": str(row[3]),
+                    "port": int(row[4]),
+                    "round_number": round_number,
+                    "status": "PENDING",
+                    "operations": {},
+                    "last_checked_at": None,
                 },
             )
-        except Exception:  # noqa: BLE001 - do not expose persistence internals
-            self._json(500, {"code": "DASHBOARD_ERROR"})
-        finally:
-            if conn:
-                conn.close()
+            if row[5] is None:
+                continue
+            service["operations"][str(row[5])] = {
+                "status": str(row[6]),
+                "message": str(row[7]),
+                "duration_ms": int(row[8]),
+                "created_at": str(row[9]),
+            }
+            service["last_checked_at"] = str(row[9])
+
+        for service in services.values():
+            statuses = [operation["status"] for operation in service["operations"].values()]
+            if statuses:
+                service["status"] = max(
+                    statuses,
+                    key=lambda status: CHECKER_STATUS_PRIORITY.get(status, 0),
+                )
+
+        self._json(
+            200,
+            {
+                "match": Match.from_row(match_row).as_dict(),
+                "round": current_round.as_dict() if current_round is not None else None,
+                "policy": policy.as_dict(),
+                "standings": standings,
+                "services": list(services.values()),
+            },
+        )
 
     def _scores(self, round_number: int | None = None) -> None:
-        conn = None
-        try:
-            conn = db.get_db_connection()
+        with db.connect() as conn:
             if round_number is not None:
                 exists = conn.execute(
                     "SELECT 1 FROM rounds WHERE match_id = 1 AND round_number = ?",
                     (round_number,),
                 ).fetchone()
                 if exists is None:
-                    self._json(
+                    self._error(
                         404,
-                        {"code": "ROUND_NOT_FOUND", "round_number": round_number},
+                        "ROUND_NOT_FOUND",
+                        f"round {round_number} does not exist",
+                        round_number=round_number,
                     )
                     return
-            reconcile_score_events(conn, match_id=1)
+            ensure_score_events(conn, match_id=1)
             policy = get_scoring_policy(conn, match_id=1)
-            standings = standings_from_events(
-                conn,
-                match_id=1,
-                round_number=round_number,
+            standings = standings_from_events(conn, match_id=1, round_number=round_number)
+        body: dict[str, object] = {
+            "match_id": 1,
+            "policy": policy.as_dict(),
+            "tiebreaker": list(TIEBREAKER),
+            "standings": standings,
+        }
+        if round_number is not None:
+            body["round_number"] = round_number
+        self._json(200, body)
+
+    def _match_id_query(self, parsed: ParseResult) -> int | None:
+        values = parse_qs(parsed.query).get("match_id", [])
+        if not values or not values[0].isdigit():
+            self._error(400, "MATCH_ID_REQUIRED", "match_id query param required")
+            return None
+        return int(values[0])
+
+    def _get_telemetry_export(self, parsed: ParseResult) -> None:
+        match_id = self._match_id_query(parsed)
+        if match_id is None:
+            return
+        with db.connect() as conn:
+            events = telemetry.export_match(conn, match_id)
+        self._json(200, {"match_id": match_id, "event_count": len(events), "events": events})
+
+    def _get_telemetry_metrics(self, parsed: ParseResult) -> None:
+        match_id = self._match_id_query(parsed)
+        if match_id is None:
+            return
+        with db.connect() as conn:
+            metrics = telemetry.compute_metrics(conn, match_id)
+        self._json(200, metrics)
+
+    # ── write endpoints ─────────────────────────────────────────────────────
+
+    def _post_flag_submission(self, _parsed: ParseResult) -> None:
+        body = self._read_body()
+        team_id = body.get("team_id")
+        token = self._bearer_token()
+        try:
+            authenticated = token is not None and authenticate_team(team_id, token)
+        except Exception:  # noqa: BLE001 - do not disclose authentication storage errors
+            logger.exception("team authentication failed")
+            self._json(500, {"code": SubmissionCode.INTERNAL_ERROR.value, "accepted": False})
+            return
+        if not authenticated:
+            self._json(
+                401,
+                {"code": SubmissionCode.UNAUTHORIZED.value, "accepted": False},
+                {"WWW-Authenticate": "Bearer"},
             )
-            body: dict[str, object] = {
-                "match_id": 1,
-                "policy": policy.as_dict(),
-                "tiebreaker": list(TIEBREAKER),
-                "standings": standings,
-            }
-            if round_number is not None:
-                body["round_number"] = round_number
-            self._json(200, body)
-        except Exception:  # noqa: BLE001 - do not expose persistence internals
-            self._json(500, {"code": "SCORING_ERROR"})
-        finally:
-            if conn:
-                conn.close()
+            return
 
-    def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self._cors()
-        self.end_headers()
+        rate_limit = self.submission_rate_limiter.check(team_id)
+        if not rate_limit.allowed:
+            self._json(
+                429,
+                {"code": SubmissionCode.RATE_LIMITED.value, "accepted": False},
+                {"Retry-After": str(rate_limit.retry_after_seconds)},
+            )
+            return
 
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
+        try:
+            result = record_submission(team_id, body.get("flag"))
+        except Exception:  # noqa: BLE001 - keep database details out of API responses
+            logger.exception("flag submission failed")
+            self._json(500, {"code": SubmissionCode.INTERNAL_ERROR.value, "accepted": False})
+            return
 
-        # ── GET /health ──
-        if path == "/health":
-            db_ok = db.check_db_readiness()
-            if db_ok:
-                self._json(200, {"status": "UP", "database": "connected"})
+        _emit_submission(result, team_id)
+        self._json(SUBMISSION_HTTP_STATUS[result.code], result.as_dict())
+
+    def _post_match_restart(self, _parsed: ParseResult) -> None:
+        try:
+            if self.tick_engine is not None:
+                match_row = self.tick_engine.restart_match()
             else:
-                self._json(503, {"status": "DOWN", "database": "disconnected"})
-            return
-
-        # ── GET /match ──
-        if path == "/match" or path == "/api/match":
-            conn = None
-            try:
-                conn = db.get_db_connection()
-                cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT id, status, created_at, updated_at FROM matches WHERE id = 1;"
-                )
-                row = cursor.fetchone()
-                if row:
-                    match_obj = Match.from_row(row)
-                    self._json(
-                        200,
-                        {
-                            "match_id": match_obj.id,
-                            "status": match_obj.status.value,
-                            "created_at": match_obj.created_at,
-                            "updated_at": match_obj.updated_at,
-                        },
-                    )
-                else:
-                    self._json(404, {"error": "match not found"})
-            except Exception as e:
-                self._json(500, {"error": f"Database error: {str(e)}"})
-            finally:
-                if conn:
-                    conn.close()
-            return
-
-        # ── GET /teams ──
-        if path == "/teams":
-            conn = None
-            try:
-                conn = db.get_db_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT id, name, ip_address FROM teams ORDER BY id ASC;")
-                rows = cursor.fetchall()
-                teams_list = [{"id": row[0], "name": row[1], "ip_address": row[2]} for row in rows]
-                self._json(200, {"teams": teams_list})
-            except Exception as e:
-                self._json(500, {"error": f"Database error: {str(e)}"})
-            finally:
-                if conn:
-                    conn.close()
-            return
-
-        # ── GET /services ──
-        if path == "/services":
-            conn = None
-            try:
-                conn = db.get_db_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT id, name, port FROM services ORDER BY id ASC;")
-                rows = cursor.fetchall()
-                services_list = [{"id": r[0], "name": r[1], "port": r[2]} for r in rows]
-                self._json(200, {"services": services_list})
-            except Exception as e:
-                self._json(500, {"error": f"Database error: {str(e)}"})
-            finally:
-                if conn:
-                    conn.close()
-            return
-
-        # ── GET /rounds/current ──
-        if path == "/rounds/current" or path == "/api/rounds/current":
-            conn = None
-            try:
-                conn = db.get_db_connection()
-                row = conn.execute(
-                    """
-                    SELECT id, match_id, round_number, status, started_at,
-                           deadline_at, completed_at, duration_seconds, error
-                    FROM rounds WHERE match_id = 1
-                    ORDER BY round_number DESC LIMIT 1
-                    """
-                ).fetchone()
-                if row is None:
-                    self._json(404, {"error": "no rounds have started"})
-                else:
-                    self._json(
-                        200,
-                        {
-                            "id": row[0],
-                            "match_id": row[1],
-                            "round_number": row[2],
-                            "status": row[3],
-                            "started_at": row[4],
-                            "deadline_at": row[5],
-                            "completed_at": row[6],
-                            "duration_seconds": row[7],
-                            "error": row[8],
-                        },
-                    )
-            except Exception as exc:
-                self._json(500, {"error": f"Database error: {str(exc)}"})
-            finally:
-                if conn:
-                    conn.close()
-            return
-
-        # ── GET /standings ──
-        if path == "/standings" or path == "/api/standings":
-            self._scores()
-            return
-
-        # ── GET /dashboard ──
-        if path == "/dashboard" or path == "/api/dashboard":
-            self._dashboard()
-            return
-
-        # ── GET /rounds/{number}/scores ──
-        round_scores_match = re.fullmatch(r"(?:/api)?/rounds/(\d+)/scores", path)
-        if round_scores_match:
-            self._scores(int(round_scores_match.group(1)))
-            return
-
-        # ── GET /telemetry/export?match_id=N ──
-        if path in {"/telemetry/export", "/api/telemetry/export"}:
-            if not self._require_operator():
-                return
-            from urllib.parse import parse_qs
-
-            qs = parse_qs(parsed.query)
-            match_id_strs = qs.get("match_id", [])
-            if not match_id_strs or not match_id_strs[0].isdigit():
-                self._json(400, {"error": "match_id query param required"})
-                return
-            match_id = int(match_id_strs[0])
-            conn = None
-            try:
-                conn = db.get_db_connection()
-                events = telemetry.export_match(conn, match_id)
-                self._json(
-                    200, {"match_id": match_id, "event_count": len(events), "events": events}
-                )
-            except Exception:
-                self._json(500, {"error": "export failed"})
-            finally:
-                if conn:
-                    conn.close()
-            return
-
-        # ── GET /telemetry/metrics?match_id=N ──
-        if path in {"/telemetry/metrics", "/api/telemetry/metrics"}:
-            if not self._require_operator():
-                return
-            from urllib.parse import parse_qs
-
-            qs = parse_qs(parsed.query)
-            match_id_strs = qs.get("match_id", [])
-            if not match_id_strs or not match_id_strs[0].isdigit():
-                self._json(400, {"error": "match_id query param required"})
-                return
-            match_id = int(match_id_strs[0])
-            conn = None
-            try:
-                conn = db.get_db_connection()
-                metrics = telemetry.compute_metrics(conn, match_id)
-                self._json(200, metrics)
-            except Exception:
-                self._json(500, {"error": "metrics failed"})
-            finally:
-                if conn:
-                    conn.close()
-            return
-
-        self._json(404, {"error": "not found"})
-
-    def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
-
-        # ── POST /flags/submit ──
-        if path == "/flags/submit" or path == "/api/flags/submit":
-            body = self._read_body()
-            team_id = body.get("team_id")
-            token = self._bearer_token()
-            try:
-                authenticated = token is not None and authenticate_team(team_id, token)
-            except Exception:  # noqa: BLE001 - do not disclose authentication storage errors
-                self._json(
-                    500,
-                    {"code": SubmissionCode.INTERNAL_ERROR.value, "accepted": False},
-                )
-                return
-            if not authenticated:
-                self._json(
-                    401,
-                    {"code": SubmissionCode.UNAUTHORIZED.value, "accepted": False},
-                    {"WWW-Authenticate": "Bearer"},
-                )
-                return
-
-            rate_limit = self.submission_rate_limiter.check(team_id)
-            if not rate_limit.allowed:
-                self._json(
-                    429,
-                    {"code": SubmissionCode.RATE_LIMITED.value, "accepted": False},
-                    {"Retry-After": str(rate_limit.retry_after_seconds)},
-                )
-                return
-
-            try:
-                result = record_submission(team_id, body.get("flag"))
-            except Exception:  # noqa: BLE001 - keep database details out of API responses
-                self._json(
-                    500,
-                    {"code": SubmissionCode.INTERNAL_ERROR.value, "accepted": False},
-                )
-                return
-
-            status_by_code = {
-                SubmissionCode.ACCEPTED: 201,
-                SubmissionCode.DUPLICATE: 409,
-                SubmissionCode.SELF_OWNED: 403,
-                SubmissionCode.EXPIRED: 410,
-                SubmissionCode.MALFORMED: 400,
-                SubmissionCode.UNKNOWN: 404,
-            }
-            _emit_submission(result, team_id)
-            self._json(status_by_code[result.code], result.as_dict())
-            return
-
-        # ── POST /match/state, /match/pause, /match/resume ──
-        if path in {"/match/restart", "/api/match/restart"}:
-            if not self._require_operator():
-                return
-            conn = None
-            try:
-                if self.tick_engine is not None:
-                    match_row = self.tick_engine.restart_match()
-                else:
-                    conn = db.get_db_connection()
+                with db.connect() as conn:
                     match_row = db.restart_match(conn)
-                self.submission_rate_limiter.reset()
-                match_obj = Match.from_row(match_row)
-                self._json(
-                    200,
-                    {
-                        "match_id": match_obj.id,
-                        "status": match_obj.status.value,
-                        "created_at": match_obj.created_at,
-                        "updated_at": match_obj.updated_at,
-                    },
-                )
-            except LookupError as exc:
-                self._json(404, {"error": str(exc)})
-            except ValueError as exc:
-                self._json(409, {"error": str(exc)})
-            except Exception:  # noqa: BLE001 - do not expose persistence internals
-                self._json(500, {"error": "match restart failed"})
-            finally:
-                if conn:
-                    conn.close()
+        except LookupError as exc:
+            self._error(404, "MATCH_NOT_FOUND", str(exc))
             return
+        except ValueError as exc:
+            self._error(409, "INVALID_MATCH_STATE", str(exc))
+            return
+        self.submission_rate_limiter.reset()
+        self._json(200, Match.from_row(match_row).as_dict())
 
-        if path in {
-            "/match/state",
-            "/api/match/state",
-            "/match/start",
-            "/api/match/start",
-            "/match/pause",
-            "/api/match/pause",
-            "/match/resume",
-            "/api/match/resume",
-            "/match/finish",
-            "/api/match/finish",
-        }:
-            if not self._require_operator():
-                return
-            body = self._read_body()
-            if path.endswith("/start") or path.endswith("/resume"):
-                target_status = MatchState.RUNNING.value
-            elif path.endswith("/pause"):
-                target_status = MatchState.PAUSED.value
-            elif path.endswith("/finish"):
-                target_status = MatchState.FINISHED.value
+    def _post_match_state(self, _parsed: ParseResult) -> None:
+        target = self._read_body().get("status")
+        if not target:
+            self._error(400, "STATUS_REQUIRED", "status field is required")
+            return
+        self._transition(target)
+
+    def _post_match_action(self, _parsed: ParseResult, action: str) -> None:
+        self._transition(MATCH_ACTION_TARGETS[action])
+
+    def _transition(self, target: str | MatchState) -> None:
+        try:
+            if self.tick_engine is not None:
+                result = self.tick_engine.transition(target)
             else:
-                target_status = body.get("status")
-            if not target_status:
-                self._json(400, {"error": "status field is required"})
-                return
-
-            conn = None
-            try:
-                conn = db.get_db_connection()
-                cursor = conn.cursor()
-
-                # Get current match state
-                cursor.execute("SELECT status FROM matches WHERE id = 1;")
-                row = cursor.fetchone()
-                if not row:
-                    self._json(404, {"error": "Match with ID 1 not found."})
-                    return
-
-                current_status = row[0]
-
-                # Validate transition (raises ValueError on failure)
-                try:
-                    new_state = validate_state_transition(current_status, target_status)
-                except ValueError as err:
-                    self._json(400, {"error": str(err)})
-                    return
-
-                # If transition is valid and not a no-op, update db
-                if current_status != new_state.value:
-                    cursor.execute(
-                        "UPDATE matches SET status = ? WHERE id = 1;", (new_state.value,)
-                    )
-                    conn.commit()
+                with db.connect() as conn:
+                    result = db.transition_match(conn, target)
+                if result.changed:
                     telemetry.emit_safe(
                         db.get_db_path(),
                         telemetry.MATCH_STATE_CHANGED,
                         "gameserver",
                         match_id=1,
-                        payload={"from": current_status, "to": new_state.value},
+                        payload={"from": result.previous.value, "to": result.match.status.value},
                     )
+        except LookupError as exc:
+            self._error(404, "MATCH_NOT_FOUND", str(exc))
+            return
+        except db.MatchTransitionConflict as exc:
+            self._error(409, "MATCH_STATE_CONFLICT", str(exc))
+            return
+        except ValueError as exc:
+            self._error(400, "INVALID_TRANSITION", str(exc))
+            return
+        self._json(200, result.match.as_dict())
 
-                # Return fresh status
-                cursor.execute(
-                    "SELECT id, status, created_at, updated_at FROM matches WHERE id = 1;"
+    def _post_round_step(self, _parsed: ParseResult) -> None:
+        if self.tick_engine is None:
+            self._error(503, "ROUND_ENGINE_UNAVAILABLE", "round engine is not configured")
+            return
+        try:
+            record = self.tick_engine.single_step()
+        except OperatorStateError as exc:
+            self._error(409, "INVALID_MATCH_STATE", str(exc))
+            return
+        except RoundEngineError as exc:
+            self._error(500, "ROUND_FAILED", str(exc))
+            return
+        self._json(200, {"round": record.as_dict()})
+
+    def _post_telemetry_ingest(self, _parsed: ParseResult) -> None:
+        events = self._read_body().get("events")
+        if not isinstance(events, list):
+            self._error(400, "EVENTS_REQUIRED", "body must contain an 'events' list")
+            return
+        ingested = 0
+        with db.connect() as conn, db.transaction(conn):
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                event_type = event.get("event_type")
+                if not isinstance(event_type, str) or not event_type:
+                    continue
+                match_id = event.get("match_id")
+                round_number = event.get("round_number")
+                team_id = event.get("team_id")
+                payload = event.get("payload")
+                correlation_id = event.get("correlation_id")
+                telemetry.emit(
+                    conn,
+                    event_type,
+                    event.get("source", "external"),
+                    match_id=match_id if isinstance(match_id, int) else None,
+                    round_number=round_number if isinstance(round_number, int) else None,
+                    team_id=team_id if isinstance(team_id, int) else None,
+                    payload=payload if isinstance(payload, dict) else {},
+                    correlation_id=str(correlation_id) if correlation_id else None,
                 )
-                match_row = cursor.fetchone()
-                match_obj = Match.from_row(match_row)
-                self._json(
-                    200,
-                    {
-                        "match_id": match_obj.id,
-                        "status": match_obj.status.value,
-                        "created_at": match_obj.created_at,
-                        "updated_at": match_obj.updated_at,
-                    },
-                )
+                ingested += 1
+        self._json(200, {"ingested": ingested})
 
-            except Exception as e:
-                self._json(500, {"error": f"Database error: {str(e)}"})
-            finally:
-                if conn:
-                    conn.close()
-            return
 
-        # ── POST /rounds/step ──
-        if path == "/rounds/step" or path == "/api/rounds/step":
-            if not self._require_operator():
-                return
-            if self.tick_engine is None:
-                self._json(503, {"error": "round engine is not configured"})
-                return
-            try:
-                record = self.tick_engine.single_step()
-                self._json(200, {"round": record.as_dict()})
-            except OperatorStateError as exc:
-                self._json(409, {"error": str(exc)})
-            except RoundEngineError as exc:
-                self._json(500, {"error": str(exc)})
-            except Exception as exc:  # noqa: BLE001 - HTTP boundary
-                self._json(500, {"error": f"round step failed: {type(exc).__name__}"})
-            return
+def prepare_database(config_file: str) -> db.RegistrySyncResult:
+    """Migrate the schema, sync the registry and repair the score journal.
 
-        # ── POST /telemetry/ingest ──
-        if path in {"/telemetry/ingest", "/api/telemetry/ingest"}:
-            if not self._require_operator():
-                return
-            body = self._read_body()
-            events = body.get("events")
-            if not isinstance(events, list):
-                self._json(400, {"error": "body must contain an 'events' list"})
-                return
-            conn = None
-            ingested = 0
-            try:
-                conn = db.get_db_connection()
-                for ev in events:
-                    if not isinstance(ev, dict):
-                        continue
-                    event_type = ev.get("event_type")
-                    source = ev.get("source", "external")
-                    if not isinstance(event_type, str) or not event_type:
-                        continue
-                    match_id = ev.get("match_id")
-                    round_number = ev.get("round_number")
-                    team_id = ev.get("team_id")
-                    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-                    correlation_id = ev.get("correlation_id")
-                    telemetry.emit(
-                        conn,
-                        event_type,
-                        source,
-                        match_id=match_id if isinstance(match_id, int) else None,
-                        round_number=round_number if isinstance(round_number, int) else None,
-                        team_id=team_id if isinstance(team_id, int) else None,
-                        payload=payload,
-                        correlation_id=str(correlation_id) if correlation_id else None,
-                    )
-                    ingested += 1
-                conn.commit()
-                self._json(200, {"ingested": ingested})
-            except Exception:
-                self._json(500, {"error": "ingest failed"})
-            finally:
-                if conn:
-                    conn.close()
-            return
-
-        self._json(404, {"error": "not found"})
+    Raises on a schema or registry problem so the process exits loudly instead
+    of serving a half-configured arena.
+    """
+    with db.connect() as conn:
+        db.initialize_schema(conn)
+    with db.connect() as conn:
+        result = db.sync_registry(conn, config_file)
+    try:
+        with db.connect() as conn:
+            repaired = reconcile_score_events(conn, match_id=1)
+        if repaired:
+            print(f"[*] Repaired {repaired} missing score event(s).")
+    except Exception:  # noqa: BLE001 - scoring is replayable; startup can continue
+        logger.exception("startup score reconciliation failed")
+    return result
 
 
 def main() -> None:
@@ -743,27 +613,23 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # 1. Initialize DB schema
-    print("[*] Initializing database...")
-    try:
-        conn = db.get_db_connection()
-        db.initialize_schema(conn)
-        conn.close()
-    except Exception as e:
-        print(f"[!] Database initialization failed: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    # 2. Sync team/service registry with current configuration
+    # 1. Migrate the schema and sync teams/services with the current configuration.
     config_file = db.get_config_path()
-    print(f"[*] Synchronizing registry from config path: {config_file}")
+    print(f"[*] Initializing database and registry from config path: {config_file}")
     try:
-        conn = db.get_db_connection()
-        db.sync_registry(conn, config_file)
-        conn.close()
-        print("[+] Registry synchronized successfully.")
-    except Exception as e:
-        print(f"[!] Registry synchronization failed: {e}", file=sys.stderr)
-        # We don't fail-hard on registry sync in case file isn't mounted during tests/local startup
+        registry = prepare_database(config_file)
+    except Exception as exc:
+        print(f"[!] Gameserver startup failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(
+        f"[+] Schema v{db.SCHEMA_VERSION}; active teams: "
+        f"{', '.join(map(str, registry.active_team_ids))}; service: {registry.service_name}"
+    )
+    if registry.inactive_team_ids:
+        print(
+            "[*] Deactivated teams kept for history: "
+            f"{', '.join(map(str, registry.inactive_team_ids))}"
+        )
 
     config = db.parse_arena_config(config_file)
     GameserverAPIHandler.submission_rate_limiter = TeamRateLimiter(
@@ -780,7 +646,7 @@ def main() -> None:
         )
         sys.exit(1)
 
-    # 3. Start the persisted round scheduler.
+    # 2. Start the persisted round scheduler.
     try:
         tick_engine = build_tick_engine()
     except Exception as e:
@@ -796,7 +662,7 @@ def main() -> None:
     )
     scheduler.start()
 
-    # 4. Start HTTP server
+    # 3. Start HTTP server
     server = ThreadingHTTPServer((args.host, args.port), GameserverAPIHandler)
     print(f"[*] Gameserver API listening on http://{args.host}:{args.port}")
     try:

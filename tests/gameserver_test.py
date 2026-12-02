@@ -137,12 +137,20 @@ class GameserverTest(unittest.TestCase):
                 f.write("ARENA_SERVICE_TEMPLATE=services/turtle-notes\n")
                 f.write("ARENA_TEAM_TOKEN_PATTERN=test-team{team}-submission-token-secret\n")
 
-            db.sync_registry(self.conn, config_path)
-            cursor.execute("SELECT id FROM teams ORDER BY id ASC;")
-            teams_after = cursor.fetchall()
-            self.assertEqual(len(teams_after), 2)
-            self.assertEqual(teams_after[0][0], 1)
-            self.assertEqual(teams_after[1][0], 2)
+            result = db.sync_registry(self.conn, config_path)
+            self.assertEqual(result.active_team_ids, (1, 2))
+            self.assertEqual(result.inactive_team_ids, (3,))
+            # Removed teams are deactivated, never deleted, so history survives.
+            cursor.execute("SELECT id, active FROM teams ORDER BY id ASC;")
+            self.assertEqual(cursor.fetchall(), [(1, 1), (2, 1), (3, 0)])
+
+            # Growing the arena again reactivates the same team row.
+            with open(config_path, "a") as f:
+                f.write("ARENA_TEAM_COUNT=3\n")
+            result = db.sync_registry(self.conn, config_path)
+            self.assertEqual(result.inactive_team_ids, ())
+            cursor.execute("SELECT id FROM teams WHERE active = 1 ORDER BY id ASC;")
+            self.assertEqual([row[0] for row in cursor.fetchall()], [1, 2, 3])
 
         finally:
             os.unlink(config_path)
