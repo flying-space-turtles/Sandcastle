@@ -5,6 +5,8 @@ import vulnMachineDockerfile from '../../docker/vuln/Dockerfile?raw';
 import firewallDockerfile from '../../firewall/Dockerfile?raw';
 import vulnDockerfile from '../../services/example-vuln/Dockerfile?raw';
 import AgentsPanel from './components/AgentsPanel';
+import BoardPage from './components/aiLab/BoardPage';
+import OperatorGate from './components/OperatorGate';
 import BotPanel from './components/BotPanel';
 import DetailsPanel from './components/DetailsPanel';
 import DockerCanvas from './components/DockerCanvas';
@@ -71,6 +73,7 @@ const App = () => {
   const [mode, setMode] = useState<Mode>('scoreboard');
   const topology = useMemo(() => buildTopology(defaultComposeYaml), []);
   const [selectedNode, setSelectedNode] = useState<MachineNodeData | null>(null);
+  const [focusRunId, setFocusRunId] = useState<string | null>(null);
 
   const { events, connected, liveEdges } = useNetworkEvents();
 
@@ -82,6 +85,8 @@ const App = () => {
     }),
     [topology],
   );
+
+  const openMatch = useCallback(() => setMode('scoreboard'), []);
 
   const handleSelectNode = useCallback((node: MachineNodeData | null) => {
     setSelectedNode(node);
@@ -126,8 +131,17 @@ const App = () => {
         </main>
       )}
 
-      {mode === 'bot' && <BotPanel />}
-      {mode === 'agents' && <AgentsPanel />}
+      {mode === 'bot' && (
+        <OperatorGate onOpenMatch={openMatch}>
+          <BotPanel focusRunId={focusRunId} onFocusHandled={() => setFocusRunId(null)} />
+        </OperatorGate>
+      )}
+      {mode === 'agents' && <OperatorGate onOpenMatch={openMatch}><AgentsPanel /></OperatorGate>}
+      {mode === 'board' && (
+        <OperatorGate onOpenMatch={openMatch}>
+          <BoardPage onOpenRun={(runId) => { setFocusRunId(runId); setMode('bot'); }} />
+        </OperatorGate>
+      )}
       </div>
     </div>
   );

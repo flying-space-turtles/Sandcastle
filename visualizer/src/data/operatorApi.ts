@@ -3,7 +3,7 @@ import { botApiUrl } from './arenaConfig';
 export const OPERATOR_TOKEN_STORAGE_KEY = 'sandcastle.operatorToken';
 
 export class OperatorAuthError extends Error {
-  constructor(message = 'Enter the operator token in Match controls before using Bots or AI Lab.') {
+  constructor(message = 'Enter the operator token in Match controls before using AI Lab, Board or Runs.') {
     super(message);
     this.name = 'OperatorAuthError';
   }

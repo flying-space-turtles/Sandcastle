@@ -1,7 +1,7 @@
 import type { Edge, Node } from 'reactflow';
 import { ARENA_CONFIG } from './data/arenaConfig';
 
-export type Mode = 'scoreboard' | 'topology' | 'firewall' | 'bot' | 'agents';
+export type Mode = 'scoreboard' | 'topology' | 'firewall' | 'bot' | 'agents' | 'board';
 
 export type BotTargetPolicy = 'all_opponents' | 'selected';
 

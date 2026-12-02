@@ -124,6 +124,23 @@ class BotAPIValidationTest(unittest.TestCase):
         self.assertEqual(deleted, 1)
         self.assertEqual(bot_api.MATCH_PLAN.list(), [])
 
+    def test_match_plan_clear_one_team_keeps_other_teams(self) -> None:
+        # The AI Lab board sets a single team back to Human with
+        # POST /match-plan/agents/clear {"teams": [n]}.
+        scripted = bot_api._assignment_config({"actions": ["recon.health"]}, "scripted")
+        agent = bot_api._assignment_config({"provider": "fake"}, "attack_defense")
+        bot_api.MATCH_PLAN.upsert(1, "scripted", scripted)
+        bot_api.MATCH_PLAN.upsert(2, "attack_defense", agent)
+        try:
+            deleted = bot_api.MATCH_PLAN.delete(bot_api._validate_teams([1]))
+
+            self.assertEqual(deleted, 1)
+            rows = bot_api.MATCH_PLAN.list()
+            self.assertEqual([row["team_id"] for row in rows], [2])
+            self.assertEqual(rows[0]["assignment_kind"], "attack_defense")
+        finally:
+            bot_api.MATCH_PLAN.delete()
+
     def test_challenge_artifact_summary_includes_file_tree(self) -> None:
         challenge_id = "unit-artifact"
         sandbox = Path(_TEMP_DIR.name) / "artifact-root"
