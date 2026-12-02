@@ -3757,3 +3757,223 @@ summary:focus-visible {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.25; }
 }
+
+/* ── Board: drag-and-drop match setup (SC-027) ─────────────────────── */
+
+.ai-board {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr);
+  gap: 18px;
+  max-width: 1500px;
+  margin: 0 auto;
+}
+
+.ai-board__setup,
+.ai-board__library {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border: 1px solid var(--ops-line);
+  border-radius: 14px;
+  background: var(--ops-surface);
+}
+
+.ai-board__heading,
+.ai-board__library-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ai-board__heading p { margin: 4px 0 0; color: var(--ops-muted); font-size: 12px; }
+.ai-board__library-heading h3 { margin: 6px 0 0; color: var(--ops-text); font-size: 13px; }
+.ai-board__library-heading + .ai-board__cards { margin-bottom: 8px; }
+
+.ai-board__status {
+  padding: 4px 10px;
+  border-radius: 999px;
+  color: var(--ops-muted);
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 11px;
+  font-weight: 800;
+}
+.ai-board__status.status-running { color: var(--ops-green); }
+.ai-board__status.status-paused { color: var(--ops-amber); }
+
+.ai-board__banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-left: 3px solid var(--ops-amber);
+  border-radius: 4px 10px 10px 4px;
+  color: #fde68a;
+  background: rgba(120, 83, 10, 0.18);
+  font-size: 12px;
+}
+
+.ai-board__teams { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+
+.ai-board-row {
+  display: grid;
+  grid-template-columns: 70px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.ai-board-row__label { color: var(--ops-muted); font-size: 12px; font-weight: 800; }
+
+.ai-board-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 46px;
+  border: 1px dashed var(--ops-line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  transition: border-color 120ms, background 120ms;
+}
+.ai-board-slot.is-filled { border-style: solid; }
+.ai-board-slot.is-target { border-color: rgba(50, 197, 232, 0.55); }
+.ai-board-slot.is-over { border-color: var(--ops-cyan); background: rgba(50, 197, 232, 0.1); }
+.ai-board-slot.is-busy { opacity: 0.6; }
+
+.ai-board-slot__body {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  color: var(--ops-text);
+  background: transparent;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: left;
+  cursor: default;
+}
+.ai-board-slot.is-target .ai-board-slot__body:not(:disabled) { cursor: pointer; }
+.ai-board-slot__body:disabled { color: var(--ops-text); }
+.ai-board-slot__placeholder { color: var(--ops-muted); font-weight: 600; }
+
+.ai-board-slot__clear {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-right: 8px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--ops-muted);
+  background: transparent;
+}
+.ai-board-slot__clear:hover { color: var(--ops-red); background: rgba(251, 113, 133, 0.1); }
+.ai-board-slot__lock { margin-right: 12px; color: var(--ops-muted); }
+
+.ai-board__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 8px;
+}
+.ai-board__footer small { color: var(--ops-muted); font-size: 12px; }
+
+.ai-board__cards { display: flex; flex-direction: column; gap: 6px; }
+
+.ai-board-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--ops-line);
+  border-radius: 10px;
+  color: var(--ops-text);
+  background: rgba(255, 255, 255, 0.03);
+  text-align: left;
+  cursor: grab;
+}
+.ai-board-card:hover:not(:disabled) { border-color: rgba(50, 197, 232, 0.4); }
+.ai-board-card.is-picked { border-color: var(--ops-cyan); background: rgba(50, 197, 232, 0.12); }
+.ai-board-card:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.ai-board-card__icon { display: grid; place-items: center; color: var(--ops-cyan); }
+.ai-board-card__text { display: flex; flex-direction: column; min-width: 0; }
+.ai-board-card__text strong { font-size: 13px; text-transform: capitalize; }
+.ai-board-card__text small { color: var(--ops-muted); font-size: 11px; }
+
+.ai-board__generating { margin: 4px 0 0; color: var(--ops-amber); font-size: 12px; }
+
+@media (max-width: 900px) {
+  .ai-board { grid-template-columns: 1fr; }
+}
+
+.ai-board--loading { grid-template-columns: 1fr; }
+
+.ai-board__loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 320px;
+  border: 1px solid var(--ops-line);
+  border-radius: 14px;
+  color: var(--ops-muted);
+  background: var(--ops-surface);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.ai-board__spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--ops-line);
+  border-top-color: var(--ops-cyan);
+  border-radius: 50%;
+  animation: ai-board-spin 0.8s linear infinite;
+}
+
+@keyframes ai-board-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-board__spinner { animation: none; }
+}
+
+/* Full-page operator token prompt for AI Lab, Board and Runs. */
+.operator-gate {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  max-width: 1500px;
+  min-height: calc(100vh - 140px);
+  margin: 0 auto;
+  border: 1px solid var(--ops-line);
+  border-radius: 14px;
+  color: var(--ops-muted);
+  background: var(--ops-surface);
+  text-align: center;
+}
+.operator-gate > svg { color: var(--ops-amber); }
+.operator-gate h2 { margin: 0; color: var(--ops-text); font-size: 18px; }
+.operator-gate p { max-width: 440px; margin: 0 0 6px; font-size: 13px; }
+
+.ai-board-run-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid rgba(66, 211, 146, 0.35);
+  border-radius: 999px;
+  color: var(--ops-green);
+  background: rgba(66, 211, 146, 0.08);
+  font-size: 11px;
+  font-weight: 800;
+}
+.ai-board-run-link:hover { background: rgba(66, 211, 146, 0.16); }
+.ai-board-run-link__dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ops-green); }

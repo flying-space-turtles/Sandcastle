@@ -1,12 +1,13 @@
-import { Activity, Bot, Boxes, Brain, RadioTower, Shield, Trophy } from 'lucide-react';
+import { Activity, Boxes, Brain, LayoutGrid, PlayCircle, RadioTower, Shield, Trophy } from 'lucide-react';
 import type { Mode } from '../types';
 
 const MODES = [
   { id: 'scoreboard' as Mode, label: 'Match', icon: Trophy },
   { id: 'topology' as Mode, label: 'Arena', icon: Boxes },
   { id: 'firewall' as Mode, label: 'Traffic', icon: RadioTower },
-  { id: 'bot' as Mode, label: 'Bots', icon: Bot },
   { id: 'agents' as Mode, label: 'AI Lab', icon: Brain },
+  { id: 'board' as Mode, label: 'Board', icon: LayoutGrid },
+  { id: 'bot' as Mode, label: 'Runs', icon: PlayCircle },
 ];
 
 const countLabel = (count: number, singular: string, plural = `${singular}s`) =>
@@ -80,8 +81,9 @@ const TopologyNav = ({
             </span>
           )}
           {mode === 'scoreboard' && <span>Authoritative match operations</span>}
-          {mode === 'bot' && <span>Automated team deployments</span>}
-          {mode === 'agents' && <span>Challenge generation and AI attack/defense agents</span>}
+          {mode === 'bot' && <span>Running bots and AI agents</span>}
+          {mode === 'agents' && <span>Generate and verify vulnerable apps</span>}
+          {mode === 'board' && <span>Drag apps and players to set up the next match</span>}
         </div>
       </header>
     </>

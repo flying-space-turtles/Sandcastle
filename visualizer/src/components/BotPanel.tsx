@@ -3,6 +3,7 @@ import {
   Activity,
   Bot,
   CheckCircle2,
+  Brain,
   ChevronDown,
   CircleStop,
   Clock3,
@@ -20,6 +21,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { botApiRequest } from '../data/operatorApi';
+import AgentInspector, { StageRail, type AgentRun } from './runs/AgentInspector';
 import type { BotActionOption, BotConfig, BotPlannerOption } from '../types';
 import { DEFAULT_BOT_CONFIG } from '../types';
 
@@ -56,6 +58,11 @@ interface Deployment {
   error: string | null;
   container_up: boolean;
   config?: Record<string, unknown>;
+  agent_type?: string;
+  provider?: string;
+  model_id?: string;
+  run_id?: string;
+  stage?: AgentRun['stage'];
   summary: {
     captures: number;
     submissions: number;
@@ -112,7 +119,38 @@ const eventTitle = (event: DeploymentEvent) => {
   return event.type.replaceAll('.', ' ');
 };
 
-const BotPanel = () => {
+const isAgentRun = (deployment: Deployment) => deployment.agent_type === 'attack_defense';
+
+const runKindLabel = (deployment: Deployment) => isAgentRun(deployment)
+  ? `AI agent · ${deployment.provider || 'fake'}${deployment.model_id ? ` / ${deployment.model_id}` : ''}`
+  : 'Scripted bot';
+
+const asAgentRun = (deployment: Deployment): AgentRun => ({
+  id: deployment.id,
+  team_id: deployment.team_id,
+  bot_name: deployment.bot_name,
+  status: deployment.status,
+  agent_type: deployment.agent_type || 'attack_defense',
+  provider: deployment.provider || 'fake',
+  model_id: deployment.model_id || '',
+  run_id: deployment.run_id || deployment.id,
+  stage: deployment.stage,
+  summary: {
+    captures: deployment.summary.captures,
+    accepted: deployment.summary.accepted,
+    failures: deployment.summary.failures,
+    current_activity: deployment.summary.current_activity as unknown as Record<string, unknown> | null,
+    last_event: deployment.summary.last_event as unknown as Record<string, unknown> | null,
+  },
+});
+
+interface BotPanelProps {
+  /** Open this run when it appears (e.g. from a Board team slot). */
+  focusRunId?: string | null;
+  onFocusHandled?: () => void;
+}
+
+const BotPanel = ({ focusRunId = null, onFocusHandled }: BotPanelProps) => {
   const [deployments, setDeployments] = useState<Deployment[]>([]);
   const [teams, setTeams] = useState<TeamStatus[]>([]);
   const [catalog, setCatalog] = useState<BotCatalog>(FALLBACK_CATALOG);
@@ -128,6 +166,7 @@ const BotPanel = () => {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [filter, setFilter] = useState<'active' | 'all'>('active');
+  const [agentRunId, setAgentRunId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -175,6 +214,22 @@ const BotPanel = () => {
     const interval = window.setInterval(() => void inspect(selectedId), 4000);
     return () => window.clearInterval(interval);
   }, [inspect, selectedId]);
+
+  const openRun = useCallback((deployment: Deployment) => {
+    if (isAgentRun(deployment)) setAgentRunId(deployment.id);
+    else void inspect(deployment.id);
+  }, [inspect]);
+
+  useEffect(() => {
+    if (!focusRunId) return;
+    const target = deployments.find((deployment) => deployment.id === focusRunId);
+    if (!target) return;
+    if (!['RUNNING', 'DEPLOYING'].includes(target.status)) setFilter('all');
+    openRun(target);
+    onFocusHandled?.();
+  }, [deployments, focusRunId, onFocusHandled, openRun]);
+
+  const agentRun = deployments.find((deployment) => deployment.id === agentRunId);
 
   const actionGroups = useMemo(
     () => catalog.actions.reduce<Record<string, BotActionOption[]>>((groups, action) => {
@@ -258,27 +313,39 @@ const BotPanel = () => {
     }
   };
 
+  const stopAgent = async (deploymentId: string) => {
+    setNotice('Stopping agent…');
+    try {
+      await apiFetch(`/deployments/${deploymentId}/stop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      setNotice('Agent stopped and telemetry archived.');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Stop failed');
+    } finally {
+      await refresh();
+    }
+  };
+
   return (
     <main className="fleet-page">
       <section className="fleet-hero">
         <div>
-          <span className="page-kicker">Automation control plane</span>
-          <h1>Bot deployments</h1>
-          <p>Deploy offensive workflows, follow their current work, and inspect every capture and submission.</p>
+          <span className="page-kicker">Bots and AI agents</span>
+          <h1>Runs</h1>
+          <p>Everything that is running for a team: scripted bots and AI agents, with their timeline, captures and logs. Set up a match on the Board; deploy a bot here to test it right away.</p>
         </div>
         <div className="fleet-hero__actions">
           <span className={`connection-pill ${apiOnline ? 'is-live' : 'is-stale'}`} role="status">
             <span />{apiOnline === null ? 'Connecting' : apiOnline ? 'Controller online' : 'Controller offline'}
           </span>
           <button className="icon-button" type="button" onClick={() => void refresh()}><RefreshCw size={17} /></button>
-          <button className="primary-button" type="button" disabled={apiOnline !== true} onClick={() => setCreateOpen(true)}><Plus size={17} />New deployment</button>
+          <button className="primary-button" type="button" disabled={apiOnline !== true} onClick={() => setCreateOpen(true)}><Plus size={17} />Deploy bot now</button>
         </div>
       </section>
 
       <section className="fleet-pulse">
         <div><span className="pulse-icon is-green"><Activity size={18} /></span><p><span>Running now</span><strong>{activeCount}</strong></p></div>
         <div><span className="pulse-icon is-blue"><ShieldCheck size={18} /></span><p><span>Accepted flags</span><strong>{acceptedCount}</strong></p></div>
-        <div><span className="pulse-icon is-violet"><History size={18} /></span><p><span>Deployment history</span><strong>{deployments.length}</strong></p></div>
+        <div><span className="pulse-icon is-violet"><History size={18} /></span><p><span>Run history</span><strong>{deployments.length}</strong></p></div>
         <div><span className="pulse-icon is-amber"><Terminal size={18} /></span><p><span>Available teams</span><strong>{teams.filter((team) => team.container_up).length}/{teams.length}</strong></p></div>
       </section>
 
@@ -287,17 +354,18 @@ const BotPanel = () => {
           <button className={filter === 'active' ? 'is-active' : ''} onClick={() => setFilter('active')}>Active</button>
           <button className={filter === 'all' ? 'is-active' : ''} onClick={() => setFilter('all')}>History</button>
         </div>
-        <span>{visibleDeployments.length} deployment{visibleDeployments.length === 1 ? '' : 's'}</span>
+        <span>{visibleDeployments.length} run{visibleDeployments.length === 1 ? '' : 's'}</span>
       </div>
 
       <section className="deployment-grid">
         {visibleDeployments.map((deployment) => (
-          <button className={`deployment-card status-${deployment.status.toLowerCase()}`} key={deployment.id} onClick={() => void inspect(deployment.id)}>
+          <button className={`deployment-card status-${deployment.status.toLowerCase()}`} key={deployment.id} onClick={() => openRun(deployment)}>
             <div className="deployment-card__top">
               <span className="team-orb">T{deployment.team_id}</span>
-              <div><strong>{deployment.bot_name}</strong><span>team{deployment.team_id} · {deployment.id}</span></div>
+              <div><strong>{deployment.bot_name}</strong><span>team{deployment.team_id} · {runKindLabel(deployment)}</span></div>
               <span className="deployment-status">{deployment.status}</span>
             </div>
+            {isAgentRun(deployment) && <StageRail active={deployment.stage?.id || 'observe'} />}
             <div className="deployment-activity">
               <Activity size={15} />
               <span>{activityLabel(deployment.summary.current_activity)}</span>
@@ -315,10 +383,10 @@ const BotPanel = () => {
         ))}
         {visibleDeployments.length === 0 && (
           <div className="fleet-empty">
-            <Bot size={28} />
-            <h2>{filter === 'active' ? 'No active deployments' : 'No deployment history'}</h2>
-            <p>Create a bot deployment to begin automated arena operations.</p>
-            <button className="primary-button" disabled={apiOnline !== true} onClick={() => setCreateOpen(true)}><Plus size={16} />New deployment</button>
+            {filter === 'active' ? <Brain size={28} /> : <Bot size={28} />}
+            <h2>{filter === 'active' ? 'Nothing running' : 'No run history'}</h2>
+            <p>Start a match from the Board to launch its bots and AI agents, or deploy a bot here to test it.</p>
+            <button className="primary-button" disabled={apiOnline !== true} onClick={() => setCreateOpen(true)}><Plus size={16} />Deploy bot now</button>
           </div>
         )}
       </section>
@@ -427,6 +495,13 @@ const BotPanel = () => {
             )}
           </aside>
         </div>
+      )}
+      {agentRun && (
+        <AgentInspector
+          run={asAgentRun(agentRun)}
+          onClose={() => setAgentRunId(null)}
+          onStop={(id) => { setAgentRunId(null); void stopAgent(id); }}
+        />
       )}
     </main>
   );
