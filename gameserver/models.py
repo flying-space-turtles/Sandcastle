@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import enum
 from dataclasses import dataclass
-from typing import Optional
 
 
 class MatchState(str, enum.Enum):
@@ -33,6 +32,11 @@ VALID_TRANSITIONS = {
     MatchState.FINISHED: set(),
     MatchState.FAILED: set(),
 }
+
+
+def states_that_can_enter(target: MatchState) -> frozenset[MatchState]:
+    """Return every state with a valid non-idempotent transition into ``target``."""
+    return frozenset(state for state, targets in VALID_TRANSITIONS.items() if target in targets)
 
 
 def validate_state_transition(current: str | MatchState, target: str | MatchState) -> MatchState:
@@ -77,104 +81,57 @@ class Match:
             updated_at=row[3],
         )
 
-
-@dataclass
-class Team:
-    id: int
-    name: str
-    token_hash: str
-    ip_address: str
-
-    @classmethod
-    def from_row(cls, row: tuple) -> Team:
-        return cls(
-            id=row[0],
-            name=row[1],
-            token_hash=row[2],
-            ip_address=row[3],
-        )
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "match_id": self.id,
+            "status": self.status.value,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
 
 
-@dataclass
-class Service:
-    id: int
-    name: str
-    port: int
-
-    @classmethod
-    def from_row(cls, row: tuple) -> Service:
-        return cls(
-            id=row[0],
-            name=row[1],
-            port=row[2],
-        )
+# Column order shared by every query that reads a full round row.
+ROUND_COLUMNS = (
+    "id, match_id, round_number, status, started_at, deadline_at, "
+    "completed_at, duration_seconds, error"
+)
 
 
-@dataclass
-class Round:
+@dataclass(frozen=True)
+class RoundRecord:
     id: int
     match_id: int
     round_number: int
     status: RoundState
     started_at: str
     deadline_at: str
-    completed_at: Optional[str]
+    completed_at: str | None
     duration_seconds: int
-    error: Optional[str]
+    error: str | None
 
+    @classmethod
+    def from_row(cls, row: tuple) -> RoundRecord:
+        return cls(
+            id=row[0],
+            match_id=row[1],
+            round_number=row[2],
+            status=RoundState(row[3]),
+            started_at=row[4],
+            deadline_at=row[5],
+            completed_at=row[6],
+            duration_seconds=row[7],
+            error=row[8],
+        )
 
-@dataclass
-class Flag:
-    id: int
-    flag: str
-    match_id: int
-    team_id: int
-    service_id: int
-    round_number: int
-    target_host: str
-    service_name: str
-    service_port: int
-    status: FlagState
-    expires_after_round: int
-    created_at: str
-    expired_at: Optional[str]
-
-
-@dataclass
-class CheckerResult:
-    id: int
-    match_id: int
-    team_id: int
-    service_id: int
-    round_number: int
-    operation: str  # PUT, GET, CHECK
-    plugin_name: str
-    plugin_version: str
-    status: str  # UP, DOWN, MUMBLE, CORRUPT
-    message: str
-    duration_ms: int
-    data_json: str
-    created_at: str
-
-
-@dataclass
-class Submission:
-    id: int
-    flag: str
-    attacker_id: int
-    submitted_at: str
-    status: str  # ACCEPTED, REJECTED
-
-
-@dataclass
-class ScoreEvent:
-    id: int
-    match_id: int
-    team_id: int
-    round_number: int
-    event_type: str  # ATTACK, DEFENSE, SLA
-    points: float
-    details: Optional[str]
-    submission_id: Optional[int]
-    checker_result_id: Optional[int]
-    created_at: str
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "match_id": self.match_id,
+            "round_number": self.round_number,
+            "status": self.status.value,
+            "started_at": self.started_at,
+            "deadline_at": self.deadline_at,
+            "completed_at": self.completed_at,
+            "duration_seconds": self.duration_seconds,
+            "error": self.error,
+        }

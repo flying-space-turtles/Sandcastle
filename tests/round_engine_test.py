@@ -287,7 +287,13 @@ class RoundEngineTest(unittest.TestCase):
             target.service_name,
         )
         request = PutRequest(OperationContext(target, credentials, 1.0), flag_row[0])
-        CheckerRunner().run(conn, self.checker, request, round_number=1, match_id=1)
+        db.persist_checker_result(
+            conn,
+            target=target,
+            round_number=1,
+            result=CheckerRunner().execute(self.checker, request),
+            match_id=1,
+        )
         original_flags = conn.execute("SELECT flag FROM flags ORDER BY id").fetchall()
         # Recovery uses the persisted target snapshot, not a potentially changed
         # registry loaded during the restart.

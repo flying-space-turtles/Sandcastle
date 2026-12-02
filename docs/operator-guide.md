@@ -83,6 +83,10 @@ To persist and start a different team count:
 ./scripts/arena.sh up --teams 2
 ```
 
+Lowering the count does not delete gameserver history: teams above the new
+count are marked inactive, stop receiving rounds and cannot submit flags, and
+keep any points they scored in the current match.
+
 ### 4. Start The Operator UI
 
 The backend arena is started by `arena.sh`; the Vite development UI is a

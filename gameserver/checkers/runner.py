@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import socket
-import sqlite3
 import time
 import urllib.error
 from collections.abc import Callable
 
-import db
 from checkers.contract import (
     CheckerOperation,
     CheckerOutcome,
@@ -19,33 +17,12 @@ from checkers.contract import (
 
 
 class CheckerRunner:
-    def run(
-        self,
-        conn: sqlite3.Connection,
-        plugin: CheckerPlugin,
-        request: CheckerRequest,
-        round_number: int,
-        match_id: int = 1,
-    ) -> CheckerResult:
-        if round_number < 0:
-            raise ValueError("round_number must be non-negative")
-
-        result = self.execute(plugin, request)
-        db.persist_checker_result(
-            conn,
-            target=request.context.target,
-            round_number=round_number,
-            result=result,
-            match_id=match_id,
-        )
-        return result
-
     def execute(
         self,
         plugin: CheckerPlugin,
         request: CheckerRequest,
     ) -> CheckerResult:
-        """Execute without persistence so callers can serialize database writes."""
+        """Execute one operation; the caller persists the result (see db.persist_checker_result)."""
         started = time.monotonic()
         operation = request.operation
         outcome = self._execute(plugin, request)

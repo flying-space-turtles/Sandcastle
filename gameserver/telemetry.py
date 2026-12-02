@@ -4,7 +4,7 @@ Schema version: 1
 
 Gameserver-emitted event types:
   round.started, round.completed, round.failed
-  submission.received, submission.accepted, submission.rejected
+  submission.accepted, submission.rejected
   match.state_changed
 
 Forwarded bot-controller event types (any prefix allowed):
@@ -26,7 +26,6 @@ EVENT_SCHEMA_VERSION = 1
 ROUND_STARTED = "round.started"
 ROUND_COMPLETED = "round.completed"
 ROUND_FAILED = "round.failed"
-SUBMISSION_RECEIVED = "submission.received"
 SUBMISSION_ACCEPTED = "submission.accepted"
 SUBMISSION_REJECTED = "submission.rejected"
 MATCH_STATE_CHANGED = "match.state_changed"
@@ -104,12 +103,8 @@ def emit_safe(
     try:
         import db as _db
 
-        conn = _db.get_db_connection(db_path)
-        try:
+        with _db.connect(db_path) as conn:
             emit(conn, event_type, source, **kwargs)
-            conn.commit()
-        finally:
-            conn.close()
     except Exception:
         pass
 
@@ -146,75 +141,62 @@ def export_match(conn: sqlite3.Connection, match_id: int) -> list[dict[str, Any]
 
 def compute_metrics(conn: sqlite3.Connection, match_id: int) -> dict[str, Any]:
     """Per-team match metrics derived from game tables and telemetry events."""
-    teams = conn.execute("SELECT id, name FROM teams ORDER BY id").fetchall()
+    teams = conn.execute(
+        """
+        SELECT id, name FROM teams
+        WHERE active = 1
+           OR id IN (SELECT team_id FROM score_events WHERE match_id = ?)
+           OR id IN (SELECT team_id FROM checker_results WHERE match_id = ?)
+        ORDER BY id
+        """,
+        (match_id, match_id),
+    ).fetchall()
+
+    points: dict[tuple[int, str], tuple[float, int]] = {
+        (int(team_id), str(event_type)): (float(total), int(count))
+        for team_id, event_type, total, count in conn.execute(
+            """
+            SELECT team_id, event_type, COALESCE(SUM(points), 0.0), COUNT(*)
+            FROM score_events WHERE match_id = ?
+            GROUP BY team_id, event_type
+            """,
+            (match_id,),
+        )
+    }
+    checks: dict[int, tuple[int, int]] = {
+        int(team_id): (int(total), int(up))
+        for team_id, total, up in conn.execute(
+            """
+            SELECT team_id, COUNT(*), SUM(CASE WHEN status = 'UP' THEN 1 ELSE 0 END)
+            FROM checker_results WHERE match_id = ?
+            GROUP BY team_id
+            """,
+            (match_id,),
+        )
+    }
+    bots: dict[int, tuple[int, int]] = {
+        int(team_id): (int(actions), int(errors))
+        for team_id, actions, errors in conn.execute(
+            """
+            SELECT team_id,
+                   SUM(CASE WHEN event_type = 'bot.action.completed' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN json_extract(payload_json, '$.status') = 'error'
+                            THEN 1 ELSE 0 END)
+            FROM telemetry_events
+            WHERE match_id = ? AND team_id IS NOT NULL
+            GROUP BY team_id
+            """,
+            (match_id,),
+        )
+    }
 
     teams_out: dict[str, Any] = {}
     for team_id, team_name in teams:
-        flags_captured = conn.execute(
-            """
-            SELECT COUNT(*) FROM score_events
-            WHERE match_id = ? AND team_id = ? AND event_type = 'ATTACK'
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
-        attack_points = conn.execute(
-            """
-            SELECT COALESCE(SUM(points), 0.0) FROM score_events
-            WHERE match_id = ? AND team_id = ? AND event_type = 'ATTACK'
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
-        defense_points = conn.execute(
-            """
-            SELECT COALESCE(SUM(points), 0.0) FROM score_events
-            WHERE match_id = ? AND team_id = ? AND event_type = 'DEFENSE'
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
-        sla_points = conn.execute(
-            """
-            SELECT COALESCE(SUM(points), 0.0) FROM score_events
-            WHERE match_id = ? AND team_id = ? AND event_type = 'SLA'
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
-        checker_total = conn.execute(
-            """
-            SELECT COUNT(*) FROM checker_results
-            WHERE match_id = ? AND team_id = ?
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
-        checker_up = conn.execute(
-            """
-            SELECT COUNT(*) FROM checker_results
-            WHERE match_id = ? AND team_id = ? AND status = 'UP'
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
-        bot_actions = conn.execute(
-            """
-            SELECT COUNT(*) FROM telemetry_events
-            WHERE match_id = ? AND team_id = ? AND event_type = 'bot.action.completed'
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
-        bot_errors = conn.execute(
-            """
-            SELECT COUNT(*) FROM telemetry_events
-            WHERE match_id = ? AND team_id = ?
-              AND json_extract(payload_json, '$.status') = 'error'
-            """,
-            (match_id, team_id),
-        ).fetchone()[0]
-
+        attack_points, flags_captured = points.get((team_id, "ATTACK"), (0.0, 0))
+        defense_points, _ = points.get((team_id, "DEFENSE"), (0.0, 0))
+        sla_points, _ = points.get((team_id, "SLA"), (0.0, 0))
+        checker_total, checker_up = checks.get(team_id, (0, 0))
+        bot_actions, bot_errors = bots.get(team_id, (0, 0))
         teams_out[str(team_id)] = {
             "team_id": team_id,
             "team_name": team_name,

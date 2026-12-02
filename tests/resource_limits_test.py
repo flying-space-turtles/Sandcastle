@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "gameserver"))
+sys.path.insert(0, str(ROOT / "bot"))
 
-import resource_monitor
+from bot_lib import resource_monitor
 
 
 def _status(**kwargs: object) -> resource_monitor.ContainerStatus:

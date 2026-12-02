@@ -37,11 +37,17 @@ safe to run repeatedly. Concurrent duplicate submissions are already protected
 by the submission uniqueness constraint, so they cannot produce duplicate
 attack score.
 
+The round engine reconciles after each completed round, and the gameserver
+reconciles once at startup. Read endpoints first run a read-only check and
+reconcile only when a source is still missing its event, so normal dashboard
+polling never takes the database write lock.
+
 ## Standings
 
 Current standings are available at `GET /api/standings`. A single round is
 available at `GET /api/rounds/{round_number}/scores`. Both responses expose the
-stored policy, component totals, event counts, and tie rules.
+stored policy, component totals, event counts, and tie rules. Standings list
+every active team plus any inactive team that already has events in the match.
 
 Ordering is deterministic:
 

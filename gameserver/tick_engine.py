@@ -31,7 +31,7 @@ from checkers.contract import (
 from checkers.credentials import derive_checker_credentials
 from checkers.loader import load_checker
 from checkers.runner import CheckerRunner
-from models import FlagState, MatchState, RoundState
+from models import ROUND_COLUMNS, FlagState, MatchState, RoundRecord, RoundState
 from scoring import reconcile_score_events
 
 
@@ -89,43 +89,34 @@ class RoundEngineConfig:
 
 
 @dataclass(frozen=True)
-class RoundRecord:
-    id: int
-    match_id: int
-    round_number: int
-    status: RoundState
-    started_at: str
-    deadline_at: str
-    completed_at: str | None
-    duration_seconds: int
-    error: str | None
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "id": self.id,
-            "match_id": self.match_id,
-            "round_number": self.round_number,
-            "status": self.status.value,
-            "started_at": self.started_at,
-            "deadline_at": self.deadline_at,
-            "completed_at": self.completed_at,
-            "duration_seconds": self.duration_seconds,
-            "error": self.error,
-        }
-
-
-@dataclass(frozen=True)
 class _TargetFlag:
     target: ServiceTarget
     flag: str
 
 
 class FilesystemCheckerProvider:
+    """Load each service's checker once and reload it only when the file changes.
+
+    The bot controller can replace a checker at runtime (generated challenges),
+    so the cache is keyed by the file's mtime and size rather than kept forever.
+    """
+
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
+        self._cache: dict[Path, tuple[tuple[int, int], CheckerPlugin]] = {}
+        self._lock = threading.Lock()
 
     def __call__(self, service_name: str) -> CheckerPlugin:
-        return load_checker(self.root / service_name / "checker.py")
+        path = self.root / service_name / "checker.py"
+        stat = path.stat()
+        signature = (stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            cached = self._cache.get(path)
+            if cached is not None and cached[0] == signature:
+                return cached[1]
+            plugin = load_checker(path)
+            self._cache[path] = (signature, plugin)
+            return plugin
 
 
 PluginProvider = Callable[[str], CheckerPlugin]
@@ -189,8 +180,25 @@ class TickEngine:
     def restart_match(self) -> tuple:
         """Reset persisted match activity after any in-flight tick has finished."""
         with self._lock:
-            with closing(self._connection()) as conn:
+            with db.connect(self.db_path) as conn:
                 return db.restart_match(conn, self.match_id)
+
+    def transition(self, target: str | MatchState) -> db.MatchTransition:
+        """Apply an operator state change atomically and record it.
+
+        Deliberately does not take the tick lock: a round can take a while, and
+        the compare-and-set in ``db.transition_match`` already serializes the
+        change against the scheduler, so pause/finish stay responsive.
+        """
+        with db.connect(self.db_path) as conn:
+            result = db.transition_match(conn, target, self.match_id)
+        if result.changed:
+            self._emit(
+                telemetry.MATCH_STATE_CHANGED,
+                match_id=self.match_id,
+                payload={"from": result.previous.value, "to": result.match.status.value},
+            )
+        return result
 
     def start_round(self) -> RoundRecord:
         """Persist a round and its target/flag snapshot without running checkers."""
@@ -209,15 +217,7 @@ class TickEngine:
 
     def current_round(self) -> RoundRecord | None:
         with closing(self._connection()) as conn:
-            row = conn.execute(
-                """
-                SELECT id, match_id, round_number, status, started_at, deadline_at,
-                       completed_at, duration_seconds, error
-                FROM rounds WHERE match_id = ? ORDER BY round_number DESC LIMIT 1
-                """,
-                (self.match_id,),
-            ).fetchone()
-        return _round_from_row(row) if row else None
+            return db.latest_round(conn, self.match_id)
 
     def run_forever(self, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
@@ -231,31 +231,28 @@ class TickEngine:
         now = self.clock.now().astimezone(UTC)
         started_at = _format_timestamp(now)
         deadline_at = _format_timestamp(now + timedelta(seconds=self.config.duration_seconds))
-        conn = self._connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with closing(self._connection()) as conn, db.transaction(conn):
             active_row = conn.execute(
-                """
-                SELECT id, match_id, round_number, status, started_at, deadline_at,
-                       completed_at, duration_seconds, error
+                f"""
+                SELECT {ROUND_COLUMNS}
                 FROM rounds WHERE match_id = ? AND status = ?
                 ORDER BY round_number DESC LIMIT 1
                 """,
                 (self.match_id, RoundState.RUNNING.value),
             ).fetchone()
             if active_row is not None:
-                conn.commit()
-                return _round_from_row(active_row)
+                return RoundRecord.from_row(active_row)
 
             targets = conn.execute(
                 """
                 SELECT t.id, t.ip_address, s.id, s.name, s.port
                 FROM teams t CROSS JOIN services s
+                WHERE t.active = 1 AND s.active = 1
                 ORDER BY t.id, s.id
                 """
             ).fetchall()
             if not targets:
-                raise RoundEngineError("cannot start a round without teams and services")
+                raise RoundEngineError("cannot start a round without active teams and services")
 
             next_number = conn.execute(
                 "SELECT COALESCE(MAX(round_number), 0) + 1 FROM rounds WHERE match_id = ?",
@@ -305,7 +302,6 @@ class TickEngine:
                     expires_after_round=expires_after_round,
                     created_at=started_at,
                 )
-            conn.commit()
             record = RoundRecord(
                 id=round_id,
                 match_id=self.match_id,
@@ -317,11 +313,6 @@ class TickEngine:
                 duration_seconds=self.config.duration_seconds,
                 error=None,
             )
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
         self._emit(
             telemetry.ROUND_STARTED,
             match_id=self.match_id,
@@ -347,28 +338,29 @@ class TickEngine:
             if not flag:
                 raise RoundEngineError("flag generator returned an empty value")
             try:
-                conn.execute(
-                    """
-                    INSERT INTO flags (
-                        flag, match_id, team_id, service_id, round_number,
-                        target_host, service_name, service_port,
-                        status, expires_after_round, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        flag,
-                        self.match_id,
-                        team_id,
-                        service_id,
-                        round_number,
-                        target_host,
-                        service_name,
-                        service_port,
-                        FlagState.ACTIVE.value,
-                        expires_after_round,
-                        created_at,
-                    ),
-                )
+                with db.transaction(conn):
+                    conn.execute(
+                        """
+                        INSERT INTO flags (
+                            flag, match_id, team_id, service_id, round_number,
+                            target_host, service_name, service_port,
+                            status, expires_after_round, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            flag,
+                            self.match_id,
+                            team_id,
+                            service_id,
+                            round_number,
+                            target_host,
+                            service_name,
+                            service_port,
+                            FlagState.ACTIVE.value,
+                            expires_after_round,
+                            created_at,
+                        ),
+                    )
                 return
             except sqlite3.IntegrityError as exc:
                 if "flags.flag" not in str(exc):
@@ -506,7 +498,7 @@ class TickEngine:
 
     def _complete_round(self, record: RoundRecord, expected_results: int) -> RoundRecord:
         completed_at = _format_timestamp(self.clock.now())
-        with closing(self._connection()) as conn:
+        with closing(self._connection()) as conn, db.transaction(conn):
             actual_results = conn.execute(
                 """
                 SELECT COUNT(*) FROM checker_results
@@ -530,7 +522,6 @@ class TickEngine:
                     RoundState.RUNNING.value,
                 ),
             )
-            conn.commit()
         try:
             with closing(self._connection()) as conn:
                 reconcile_score_events(conn, match_id=record.match_id)
@@ -551,7 +542,7 @@ class TickEngine:
         failed_at = _format_timestamp(self.clock.now())
         message = f"{type(error).__name__}: {error}"[:1000]
         try:
-            with closing(self._connection()) as conn:
+            with closing(self._connection()) as conn, db.transaction(conn):
                 conn.execute(
                     """
                     UPDATE rounds SET status = ?, completed_at = ?, error = ?
@@ -565,11 +556,8 @@ class TickEngine:
                         RoundState.RUNNING.value,
                     ),
                 )
-                conn.execute(
-                    "UPDATE matches SET status = ? WHERE id = ?",
-                    (MatchState.FAILED.value, record.match_id),
-                )
-                conn.commit()
+                # Only a live match moves to FAILED; an operator FINISHED wins.
+                db.fail_match(conn, record.match_id)
         except sqlite3.Error:
             logger.exception("could not persist failed round state")
         self._emit(
@@ -617,27 +605,22 @@ class TickEngine:
     def _running_round(self) -> RoundRecord | None:
         with closing(self._connection()) as conn:
             row = conn.execute(
-                """
-                SELECT id, match_id, round_number, status, started_at, deadline_at,
-                       completed_at, duration_seconds, error
+                f"""
+                SELECT {ROUND_COLUMNS}
                 FROM rounds WHERE match_id = ? AND status = ?
                 ORDER BY round_number DESC LIMIT 1
                 """,
                 (self.match_id, RoundState.RUNNING.value),
             ).fetchone()
-        return _round_from_row(row) if row else None
+        return RoundRecord.from_row(row) if row else None
 
     def _round_by_id(self, round_id: int) -> RoundRecord | None:
         with closing(self._connection()) as conn:
             row = conn.execute(
-                """
-                SELECT id, match_id, round_number, status, started_at, deadline_at,
-                       completed_at, duration_seconds, error
-                FROM rounds WHERE id = ? AND match_id = ?
-                """,
+                f"SELECT {ROUND_COLUMNS} FROM rounds WHERE id = ? AND match_id = ?",
                 (round_id, self.match_id),
             ).fetchone()
-        return _round_from_row(row) if row else None
+        return RoundRecord.from_row(row) if row else None
 
     def _connection(self) -> sqlite3.Connection:
         return db.get_db_connection(self.db_path)
@@ -668,20 +651,6 @@ def build_tick_engine(
         config=config,
         plugin_provider=FilesystemCheckerProvider(checker_root),
         checker_master_secret=master_secret,
-    )
-
-
-def _round_from_row(row: tuple) -> RoundRecord:
-    return RoundRecord(
-        id=row[0],
-        match_id=row[1],
-        round_number=row[2],
-        status=RoundState(row[3]),
-        started_at=row[4],
-        deadline_at=row[5],
-        completed_at=row[6],
-        duration_seconds=row[7],
-        error=row[8],
     )
 
 

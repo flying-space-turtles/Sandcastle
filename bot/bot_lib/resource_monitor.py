@@ -1,8 +1,9 @@
 """Container health assessment for SC-018 resource limit monitoring.
 
-Parses Docker inspect output to detect OOM kills and restart loops.
-All functions are pure Python — no subprocess calls — so they can be tested
-without Docker or a running arena.
+Parses Docker inspect output to detect OOM kills, restart loops and disk
+pressure. The parsing and violation functions are pure, so they can be tested
+without Docker; ``query_container`` and ``scan_team_resources`` shell out to
+``docker`` and need a running arena.
 """
 
 from __future__ import annotations
